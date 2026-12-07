@@ -4,18 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Mock dependencies
 vi.mock('axios');
 vi.mock('socket.io-client');
-vi.mock('../auth.js', () => ({
-  authenticateFoundry: vi
-    .fn()
-    .mockResolvedValue({ session: 'test-session', userId: 'test-user-id' }),
-  // Real implementation — connectAndLoadWorld's handshake options are the
-  // subject of the #206 regression test below.
-  sessionSocketOptions: (session: string) => ({
-    transports: ['websocket'],
-    query: { session },
-    extraHeaders: { Cookie: `session=${session}` },
-  }),
-}));
+vi.mock('../auth.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../auth.js')>();
+  return {
+    authenticateFoundry: vi
+      .fn()
+      .mockResolvedValue({ session: 'test-session', userId: 'test-user-id' }),
+    // The real implementations, not copies — connectAndLoadWorld's handshake
+    // URL and options are the subject of the #206/#231 handshake tests below.
+    sessionSocketOptions: actual.sessionSocketOptions,
+    socketOrigin: actual.socketOrigin,
+  };
+});
 vi.mock('../../utils/logger.js', () => ({
   logger: {
     debug: vi.fn(),
@@ -31,6 +31,7 @@ vi.mock('../../config/index.js', () => ({
 }));
 
 const { FoundryClient } = await import('../client.js');
+const { logger } = await import('../../utils/logger.js');
 
 const mockAxios = vi.mocked(axios);
 
@@ -80,6 +81,122 @@ describe('FoundryClient', () => {
     });
   });
 
+  describe('testConnection authentication', () => {
+    it('probes /api/world for a valid REST key without username/password', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000', apiKey: 'test-api-key' });
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: { success: true, data: { id: 'world-1', title: 'Test World' } },
+      });
+
+      await expect(client.testConnection()).resolves.toBe(true);
+
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(1);
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+      expect(client.isConnected()).toBe(true);
+    });
+
+    it.each([401, 403])('rejects REST API key failures (HTTP %i)', async (status) => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000', apiKey: 'invalid-key' });
+      mockAxiosInstance.get.mockRejectedValue(
+        Object.assign(new Error('Unauthorized'), {
+          response: { status, data: { error: 'Unauthorized' } },
+        }),
+      );
+
+      await expect(client.testConnection()).rejects.toThrow('FOUNDRY_API_KEY was rejected');
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(1);
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it('rejects a 200 HTML response instead of treating it as a valid REST API', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000', apiKey: 'test-api-key' });
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: '<html>Foundry Virtual Tabletop</html>',
+      });
+
+      await expect(client.testConnection()).rejects.toThrow(
+        'REST module did not answer /api/world with JSON',
+      );
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+    });
+
+    it('does not fall back to the public root page when the REST route is missing', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000', apiKey: 'test-api-key' });
+      mockAxiosInstance.get.mockImplementation(async (url: string) => {
+        if (url === '/') {
+          return { status: 200, data: '<html>Foundry</html>' };
+        }
+        throw Object.assign(new Error('HTTP 404'), { response: { status: 404 } });
+      });
+
+      await expect(client.testConnection()).rejects.toThrow('HTTP 404');
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(1);
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+    });
+
+    it('prefers REST authentication when both an API key and credentials are configured', async () => {
+      client = new FoundryClient({
+        baseUrl: 'http://localhost:30000',
+        apiKey: 'test-api-key',
+        username: 'gm',
+        password: 'gm-password',
+      });
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: { success: true, data: { id: 'world-1' } },
+      });
+
+      await expect(client.testConnection()).resolves.toBe(true);
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+    });
+
+    it('requires credentials in Socket.IO mode instead of testing the public root page', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      mockAxiosInstance.get.mockResolvedValue({ status: 200, data: '<html>Foundry</html>' });
+
+      await expect(client.testConnection()).rejects.toThrow(
+        'Socket.IO mode requires username/userId and password',
+      );
+      expect(mockAxiosInstance.get).not.toHaveBeenCalled();
+    });
+
+    it('continues to use the authenticated Socket.IO connect path', async () => {
+      client = new FoundryClient({
+        baseUrl: 'http://localhost:30000',
+        username: 'gm',
+        password: 'gm-password',
+      });
+      const connect = vi.spyOn(client, 'connect').mockResolvedValue();
+
+      await expect(client.testConnection()).resolves.toBe(true);
+      expect(connect).toHaveBeenCalledOnce();
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+    });
+
+    it('authenticates via connect() for the userId + password path instead of GET /', async () => {
+      // This config used to fall through to the unauthenticated GET /; it now
+      // routes through the authenticated connect() path (#288).
+      client = new FoundryClient({
+        baseUrl: 'http://localhost:30000',
+        userId: 'gm-user-id',
+        password: 'gm-password',
+      });
+      const connect = vi.spyOn(client, 'connect').mockResolvedValue();
+
+      await expect(client.testConnection()).resolves.toBe(true);
+      expect(connect).toHaveBeenCalledOnce();
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/');
+    });
+  });
+
   describe('REST API mode (with apiKey)', () => {
     beforeEach(() => {
       client = new FoundryClient({
@@ -88,42 +205,167 @@ describe('FoundryClient', () => {
       });
     });
 
-    it('should connect via REST API', async () => {
-      mockAxiosInstance.get.mockResolvedValue({ status: 200, data: {} });
+    // #230: `/api/status` is served unauthenticated by Foundry core, so a 200
+    // there proves neither the REST module nor the key. The probe must hit an
+    // authenticated module route and validate the body shape.
+    it('should connect via REST API when /api/world answers with the module envelope', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: { success: true, data: { id: 'world-1', title: 'Test World', system: 'dnd5e' } },
+      });
       await client.connect();
       expect(client.isConnected()).toBe(true);
-      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/status');
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
+      expect(mockAxiosInstance.get).not.toHaveBeenCalledWith('/api/status');
     });
 
-    it('should search actors via REST API', async () => {
-      const mockData = { actors: [{ _id: '1', name: 'Hero', type: 'character' }] };
-      mockAxiosInstance.get.mockResolvedValue({ data: mockData });
+    it('should reject a bare JSON object: it is not the module envelope (#310)', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: { id: 'world-1', title: 'Test World', system: 'dnd5e' },
+      });
+      await expect(client.connect()).rejects.toThrow(/\{success: true, data\} envelope/);
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it('should reject a success: false envelope', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: { success: false, error: 'Unauthorized', message: 'Valid API key required' },
+      });
+      await expect(client.connect()).rejects.toThrow(/envelope/);
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it('should reject and stay disconnected when /api/world answers 200 with HTML', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        status: 200,
+        data: '<!DOCTYPE html><html><body>Foundry Virtual Tabletop</body></html>',
+      });
+      await expect(client.connect()).rejects.toThrow(
+        /FOUNDRY_API_KEY is set but the REST module did not answer \/api\/world with JSON/,
+      );
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it.each([
+      ['an array', []],
+      ['null', null],
+      ['a string', 'ok'],
+    ])('should reject a /api/world body that is %s', async (_label, data) => {
+      mockAxiosInstance.get.mockResolvedValue({ status: 200, data });
+      await expect(client.connect()).rejects.toThrow(/did not answer \/api\/world with JSON/);
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it.each([401, 403])('should report a rejected key on /api/world %i', async (status) => {
+      mockAxiosInstance.get.mockRejectedValue(
+        Object.assign(new Error(`Request failed with status code ${status}`), {
+          response: { status, data: { error: 'Unauthorized' } },
+        }),
+      );
+      await expect(client.connect()).rejects.toThrow(
+        new RegExp(`FOUNDRY_API_KEY was rejected.*HTTP ${status}`),
+      );
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it.each([404, 500])('should report a missing module on /api/world %i', async (status) => {
+      mockAxiosInstance.get.mockRejectedValue(
+        Object.assign(new Error(`Request failed with status code ${status}`), {
+          response: { status, data: 'Not Found' },
+        }),
+      );
+      await expect(client.connect()).rejects.toThrow(
+        new RegExp(`did not answer /api/world with JSON.*: HTTP ${status}$`),
+      );
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it('should rethrow a transport error (no HTTP response) unchanged', async () => {
+      // "Server unreachable" must stay visible, not be relabelled as a key or
+      // module problem.
+      const transportError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:30000'), {
+        code: 'ECONNREFUSED',
+      });
+      mockAxiosInstance.get.mockRejectedValue(transportError);
+      await expect(client.connect()).rejects.toBe(transportError);
+      expect(client.isConnected()).toBe(false);
+    });
+
+    it('should send the configured key in the x-api-key header', () => {
+      const onRequest = mockAxiosInstance.interceptors.request.use.mock.calls[0]?.[0];
+      expect(onRequest).toBeTypeOf('function');
+      const reqConfig = onRequest({ headers: {} });
+      expect(reqConfig.headers['x-api-key']).toBe('test-api-key');
+    });
+
+    it('should search actors via REST API and map the module summary (#310)', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        data: {
+          success: true,
+          data: [
+            {
+              id: 'heroaaaaaaaaaaaa',
+              name: 'Hero',
+              type: 'character',
+              hp: { current: 7, max: 12 },
+              ac: 15,
+            },
+          ],
+          total: 1,
+        },
+      });
 
       const result = await client.searchActors({ query: 'Hero' });
       expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/actors', {
         params: { query: 'Hero' },
       });
-      expect(result.actors).toEqual(mockData.actors);
+      expect(result.actors).toEqual([
+        {
+          _id: 'heroaaaaaaaaaaaa',
+          name: 'Hero',
+          type: 'character',
+          hp: { value: 7, max: 12 },
+          ac: { value: 15 },
+        },
+      ]);
     });
 
-    it('should search items via REST API', async () => {
-      const mockData = { items: [{ _id: '1', name: 'Sword', type: 'weapon' }] };
-      mockAxiosInstance.get.mockResolvedValue({ data: mockData });
+    it('should search items via REST API and map the module summary', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        data: {
+          success: true,
+          data: [{ id: 'swordaaaaaaaaaaa', name: 'Sword', type: 'weapon' }],
+          total: 1,
+        },
+      });
 
       const result = await client.searchItems({ query: 'Sword', type: 'weapon', limit: 10 });
       expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/items', {
         params: { query: 'Sword', type: 'weapon', limit: 10 },
       });
-      expect(result.items).toEqual(mockData.items);
+      expect(result.items).toEqual([{ _id: 'swordaaaaaaaaaaa', name: 'Sword', type: 'weapon' }]);
     });
 
-    it('should get world info via REST API', async () => {
-      const mockWorld = { id: 'world-1', title: 'Test World', system: 'dnd5e' };
-      mockAxiosInstance.get.mockResolvedValue({ data: mockWorld });
+    it('should get world info via REST API and map it', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        data: { success: true, data: { id: 'world-1', title: 'Test World', system: 'dnd5e' } },
+      });
 
       const result = await client.getWorldInfo();
       expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/world');
-      expect(result).toEqual(mockWorld);
+      expect(result).toMatchObject({ id: 'world-1', title: 'Test World', system: 'dnd5e' });
+    });
+
+    it('should reject an unmapped REST actor shape with a clear error', async () => {
+      mockAxiosInstance.get.mockResolvedValue({
+        data: { actors: [{ _id: '1', name: 'Hero', type: 'character' }] },
+      });
+
+      await expect(client.searchActors({ query: 'Hero' })).rejects.toThrow(
+        /unexpected response shape/,
+      );
     });
 
     it('should retry failed requests', async () => {
@@ -137,7 +379,7 @@ describe('FoundryClient', () => {
       mockAxiosInstance.get
         .mockRejectedValueOnce(new Error('Network error'))
         .mockRejectedValueOnce(new Error('Network error'))
-        .mockResolvedValueOnce({ data: { actors: [] } });
+        .mockResolvedValueOnce({ data: { success: true, data: [], total: 0 } });
 
       const result = await client.searchActors({ query: 'test' });
       expect(mockAxiosInstance.get).toHaveBeenCalledTimes(3);
@@ -191,7 +433,7 @@ describe('FoundryClient', () => {
       }
 
       beforeEach(async () => {
-        mockAxiosInstance.get.mockResolvedValue({ status: 200, data: {} });
+        mockAxiosInstance.get.mockResolvedValue({ status: 200, data: { success: true, data: {} } });
         await client.connect();
         expect(client.isConnected()).toBe(true);
       });
@@ -305,7 +547,7 @@ describe('FoundryClient', () => {
       mockAxiosInstance.get
         .mockRejectedValueOnce(build4xxError(429))
         .mockRejectedValueOnce(build4xxError(429))
-        .mockResolvedValueOnce({ data: { actors: [] } });
+        .mockResolvedValueOnce({ data: { success: true, data: [], total: 0 } });
 
       const result = await client.searchActors({ query: 'x' });
       expect(mockAxiosInstance.get).toHaveBeenCalledTimes(3);
@@ -322,7 +564,7 @@ describe('FoundryClient', () => {
 
       mockAxiosInstance.get
         .mockRejectedValueOnce(build4xxError(500))
-        .mockResolvedValueOnce({ data: { actors: [] } });
+        .mockResolvedValueOnce({ data: { success: true, data: [], total: 0 } });
 
       const result = await client.searchActors({ query: 'x' });
       expect(mockAxiosInstance.get).toHaveBeenCalledTimes(2);
@@ -339,7 +581,7 @@ describe('FoundryClient', () => {
 
       mockAxiosInstance.get
         .mockRejectedValueOnce(build4xxError(503))
-        .mockResolvedValueOnce({ data: { actors: [] } });
+        .mockResolvedValueOnce({ data: { success: true, data: [], total: 0 } });
 
       await client.searchActors({ query: 'x' });
       expect(mockAxiosInstance.get).toHaveBeenCalledTimes(2);
@@ -358,7 +600,7 @@ describe('FoundryClient', () => {
       mockAxiosInstance.get
         .mockRejectedValueOnce(new Error('transient'))
         .mockRejectedValueOnce(new Error('transient'))
-        .mockResolvedValueOnce({ data: { actors: [] } });
+        .mockResolvedValueOnce({ data: { success: true, data: [], total: 0 } });
 
       const start = Date.now();
       await client.searchActors({ query: 'x' });
@@ -525,14 +767,17 @@ describe('FoundryClient', () => {
 
       it('lets a parenthesised formula through to FoundryVTT over REST', async () => {
         mockAxiosInstance.post.mockResolvedValue({
-          data: { total: 21, terms: [{ results: [16] }] },
+          data: {
+            success: true,
+            data: { total: 21, breakdown: [{ dice: '1d20', results: [16], total: 16 }] },
+          },
         });
 
         const result = await restClient().rollDice('(1d20+5)', 'Attack');
 
         expect(mockAxiosInstance.post).toHaveBeenCalledWith('/api/dice/roll', {
           formula: '(1d20+5)',
-          flavor: 'Attack',
+          reason: 'Attack',
         });
         expect(result.total).toBe(21);
       });
@@ -595,6 +840,95 @@ describe('FoundryClient', () => {
         mockAxiosInstance.post.mockRejectedValue(new Error('ECONNREFUSED'));
 
         await expect(restClient().rollDice('(1d20+5)')).rejects.toThrow(/parenthes/i);
+      });
+    });
+
+    /**
+     * Issue #254 — a REST failure used to fall through to the local roller in
+     * silence: nothing at warn level, and a result indistinguishable from a
+     * server roll. The fallback stays; it just has to be visible.
+     */
+    describe('where the roll was made (#254)', () => {
+      const API_KEY = 'secret-api-key-254';
+
+      function restClient() {
+        return new FoundryClient({ baseUrl: 'http://localhost:30000', apiKey: API_KEY });
+      }
+
+      it('marks a roll FoundryVTT evaluated as source "server" and warns about nothing', async () => {
+        mockAxiosInstance.post.mockResolvedValue({
+          data: {
+            success: true,
+            data: { total: 21, breakdown: [{ dice: '1d20', results: [16], total: 16 }] },
+          },
+        });
+
+        const result = await restClient().rollDice('1d20+5');
+
+        expect(result.source).toBe('server');
+        expect(result.total).toBe(21);
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+
+      it('warns with the HTTP status and marks the result "local" when the REST call is rejected', async () => {
+        mockAxiosInstance.post.mockRejectedValue(
+          Object.assign(new Error('Request failed with status code 503'), {
+            isAxiosError: true,
+            code: 'ERR_BAD_RESPONSE',
+            response: { status: 503, data: 'Service Unavailable' },
+            config: { headers: { 'x-api-key': API_KEY } },
+          }),
+        );
+
+        const result = await restClient().rollDice('1d20+5');
+
+        expect(result.source).toBe('local');
+        expect(result.total).toBeGreaterThanOrEqual(6);
+        expect(result.total).toBeLessThanOrEqual(25);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        const [message, meta] = vi.mocked(logger.warn).mock.calls[0] ?? [];
+        expect(String(message)).toMatch(/REST dice roll failed/i);
+        expect(meta).toMatchObject({ status: 503, code: 'ERR_BAD_RESPONSE' });
+        // The request config carries the API key header; it must not be logged.
+        expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain(API_KEY);
+      });
+
+      it('warns with the error code when the REST server cannot be reached', async () => {
+        mockAxiosInstance.post.mockRejectedValue(
+          Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:30000'), {
+            isAxiosError: true,
+            code: 'ECONNREFUSED',
+          }),
+        );
+
+        const result = await restClient().rollDice('3d6');
+
+        expect(result.source).toBe('local');
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(logger.warn).mock.calls[0]?.[1]).toMatchObject({ code: 'ECONNREFUSED' });
+      });
+
+      it('warns and marks the result "local" when the REST body fails validation', async () => {
+        mockAxiosInstance.post.mockResolvedValue({ status: 200, data: { error: 'nope' } });
+
+        const result = await restClient().rollDice('1d20');
+
+        expect(result.source).toBe('local');
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(logger.warn).mock.calls[0]?.[1]).toMatchObject({
+          reason: expect.stringMatching(/schema|body/i),
+        });
+      });
+
+      it('marks a Socket.IO / no-API-key roll as source "local" — nothing remote evaluates it', async () => {
+        const result = await new FoundryClient({ baseUrl: 'http://localhost:30000' }).rollDice(
+          '1d20',
+        );
+
+        expect(result.source).toBe('local');
+        expect(mockAxiosInstance.post).not.toHaveBeenCalled();
+        // Rolling locally is the normal path here, not a failure worth a warning.
+        expect(logger.warn).not.toHaveBeenCalled();
       });
     });
   });
@@ -847,7 +1181,10 @@ describe('FoundryClient', () => {
       folders: [],
     };
 
-    async function connectWithMockSocket(existing?: FoundryClient) {
+    async function connectWithMockSocket(
+      existing?: FoundryClient,
+      worldData?: Record<string, unknown>,
+    ) {
       const { io } = await import('socket.io-client');
       const { authenticateFoundry } = await import('../auth.js');
       // afterEach's resetAllMocks() clears the module-factory resolved value.
@@ -855,7 +1192,7 @@ describe('FoundryClient', () => {
         session: 'test-session',
         userId: 'test-user-id',
       });
-      const harness = buildHandshakeSocket(structuredClone(WORLD_DATA));
+      const harness = buildHandshakeSocket(structuredClone(worldData ?? WORLD_DATA));
       vi.mocked(io).mockReturnValue(harness.socket as never);
 
       const connected =
@@ -879,6 +1216,255 @@ describe('FoundryClient', () => {
     it('reports connected after a successful handshake', async () => {
       const { client: connected } = await connectWithMockSocket();
       expect(connected.isConnected()).toBe(true);
+    });
+
+    it('searchWorld returns a content match from a loaded snapshot', async () => {
+      const journal = {
+        _id: 'journal1',
+        name: 'Campaign Timeline',
+        pages: [
+          {
+            _id: 'page1',
+            name: 'Chapter One',
+            type: 'text',
+            text: { content: '<p>Ask about the <strong>silver key</strong>.</p>', format: 1 },
+          },
+        ],
+      };
+      const { client: connected } = await connectWithMockSocket(undefined, {
+        ...WORLD_DATA,
+        journal: [journal],
+      });
+      expect(connected.hasWorldData()).toBe(true);
+      const snapshot = structuredClone(connected.getWorldData());
+
+      const result = connected.searchWorld('SILVER KEY');
+
+      expect(result.journals).toEqual([journal]);
+      expect(result.actors).toEqual([]);
+      expect(result.items).toEqual([]);
+      expect(result.scenes).toEqual([]);
+      expect(result.matchDetails.journals.journal1).toEqual({
+        field: 'pages[0].text.content',
+        excerpt: 'Ask about the silver key.',
+      });
+      expect(connected.getWorldData()).toEqual(snapshot);
+      await connected.disconnect();
+    });
+
+    it('maps a null HP maximum to an absent max, not 0 (#289)', async () => {
+      const wounded = {
+        _id: 'actor0000000000a',
+        name: 'Wounded',
+        type: 'character',
+        system: { attributes: { hp: { value: 20, max: null } } },
+      };
+      const { client: connected } = await connectWithMockSocket(
+        undefined,
+        structuredClone({ ...WORLD_DATA, actors: [wounded] }),
+      );
+
+      const actor = await connected.getActor('actor0000000000a');
+
+      expect(actor.hp?.value).toBe(20);
+      expect(actor.hp?.max).toBeUndefined();
+    });
+
+    describe('dnd5e source data without derived values (#308)', () => {
+      /**
+       * A character as the `world` payload carries it under dnd5e 6.x: source
+       * data only. `details.level`, ability `mod`, `attributes.ac.value` and
+       * `attributes.prof` are computed client-side in `prepareData` and absent.
+       */
+      function sourceCharacter(overrides: Record<string, unknown> = {}) {
+        return {
+          _id: 'actor0000000000c',
+          name: 'Source Paladin',
+          type: 'character',
+          system: {
+            details: { level: null },
+            abilities: {
+              str: { value: 18 },
+              dex: { value: 11 },
+              con: { value: 14 },
+              int: { value: 9 },
+              wis: { value: 10 },
+              cha: { value: 1 },
+            },
+            attributes: {
+              ac: { flat: 16, calc: 'default', formula: '' },
+              hp: { value: 51, max: null, temp: 0 },
+            },
+          },
+          items: [
+            { _id: 'class000000000p1', name: 'Paladin', type: 'class', system: { levels: 7 } },
+            { _id: 'class000000000w1', name: 'Warlock', type: 'class', system: { levels: 3 } },
+            { _id: 'weapon0000000001', name: 'Longsword', type: 'weapon', system: {} },
+          ],
+          ...overrides,
+        };
+      }
+
+      async function mapActor(raw: Record<string, unknown>) {
+        const { client: connected } = await connectWithMockSocket(
+          undefined,
+          structuredClone({ ...WORLD_DATA, actors: [raw] }),
+        );
+        return connected.getActor(String(raw._id));
+      }
+
+      it('computes ability modifiers from the score when mod is absent', async () => {
+        const actor = await mapActor(sourceCharacter());
+
+        expect(actor.abilities).toEqual({
+          str: { value: 18, mod: 4 },
+          dex: { value: 11, mod: 0 },
+          con: { value: 14, mod: 2 },
+          int: { value: 9, mod: -1 },
+          wis: { value: 10, mod: 0 },
+          cha: { value: 1, mod: -5 },
+        });
+      });
+
+      it('keeps a source-provided ability mod', async () => {
+        const raw = sourceCharacter();
+        raw.system.abilities.str = { value: 18, mod: 7 } as { value: number };
+
+        const actor = await mapActor(raw);
+
+        expect(actor.abilities?.str).toEqual({ value: 18, mod: 7 });
+      });
+
+      it('sums class levels across multiclass items and derives the proficiency bonus', async () => {
+        const actor = await mapActor(sourceCharacter());
+
+        expect(actor.level).toBe(10);
+        expect(actor.attributes).toEqual({ prof: 4 });
+      });
+
+      it('keeps a source-provided details.level and does not compute proficiency', async () => {
+        const raw = sourceCharacter();
+        raw.system.details = { level: 5 } as { level: null };
+
+        const actor = await mapActor(raw);
+
+        expect(actor.level).toBe(5);
+        expect(actor.attributes).toBeUndefined();
+      });
+
+      it('shows a flat AC, which dnd5e uses as-is', async () => {
+        const raw = sourceCharacter();
+        raw.system.attributes.ac = { flat: 17, calc: 'flat', formula: '' };
+
+        const actor = await mapActor(raw);
+
+        expect(actor.ac).toEqual({ value: 17 });
+        expect(actor.derivedUnavailable).not.toContain('ac');
+      });
+
+      it('derives a non-flat AC instead of using the stored flat value', async () => {
+        // Unarmored, DEX 11: default calc is 10 + 0, not the stale flat 16.
+        const actor = await mapActor(sourceCharacter());
+
+        expect(actor.ac).toEqual({ value: 10 });
+        expect(actor.derivedUnavailable ?? []).not.toContain('ac');
+      });
+
+      it('marks an AC unavailable when it cannot be derived', async () => {
+        const raw = sourceCharacter();
+        raw.system.attributes.ac = { flat: 16, calc: 'custom', formula: '' };
+
+        const actor = await mapActor(raw);
+
+        expect(actor.ac).toBeUndefined();
+        expect(actor.derivedUnavailable).toContain('ac');
+      });
+
+      it('marks a null HP maximum unavailable', async () => {
+        const actor = await mapActor(sourceCharacter());
+
+        expect(actor.hp).toEqual({ value: 51, temp: 0 });
+        expect(actor.derivedUnavailable).toContain('hpMax');
+      });
+
+      it('leaves derivedUnavailable unset when every displayed value is present', async () => {
+        const raw = sourceCharacter();
+        raw.system.attributes = {
+          ac: { value: 15, flat: null, calc: 'default', formula: '' },
+          hp: { value: 51, max: 79, temp: 0 },
+        } as typeof raw.system.attributes;
+
+        const actor = await mapActor(raw);
+
+        expect(actor.ac).toEqual({ value: 15 });
+        expect(actor.hp?.max).toBe(79);
+        expect(actor.derivedUnavailable).toBeUndefined();
+      });
+
+      it('does not invent a level or proficiency bonus for an NPC', async () => {
+        const npc = {
+          _id: 'actor0000000000n',
+          name: 'Source Ogre',
+          type: 'npc',
+          system: {
+            details: { cr: 2 },
+            abilities: { str: { value: 19 }, int: { value: 5 } },
+            attributes: { hp: { value: 59, max: 59 } },
+          },
+          items: [],
+        };
+
+        const actor = await mapActor(npc);
+
+        expect(actor.level).toBeUndefined();
+        expect(actor.attributes).toBeUndefined();
+        expect(actor.hp).toEqual({ value: 59, max: 59 });
+        expect(actor.abilities).toEqual({
+          str: { value: 19, mod: 4 },
+          int: { value: 5, mod: -3 },
+        });
+        expect(actor.derivedUnavailable).toBeUndefined();
+      });
+    });
+
+    it('handshakes with the session cookie and the default socket path (#206, #231)', async () => {
+      const { io } = await import('socket.io-client');
+      await connectWithMockSocket();
+
+      expect(vi.mocked(io)).toHaveBeenCalledWith(
+        'http://localhost:30000',
+        expect.objectContaining({
+          path: '/socket.io/',
+          extraHeaders: { Cookie: 'session=test-session' },
+          query: { session: 'test-session' },
+        }),
+      );
+    });
+
+    it('connects to the origin with the configured socketPath behind a routePrefix (#231)', async () => {
+      const { io } = await import('socket.io-client');
+      const { authenticateFoundry } = await import('../auth.js');
+      const prefixed = new FoundryClient({
+        baseUrl: 'https://host.example/foundry',
+        username: 'gm',
+        password: 'secret',
+        socketPath: '/foundry/socket.io/',
+      });
+
+      await connectWithMockSocket(prefixed);
+
+      // The URL pathname would be read as a namespace, so io() gets the origin.
+      expect(vi.mocked(io)).toHaveBeenCalledWith(
+        'https://host.example',
+        expect.objectContaining({ path: '/foundry/socket.io/' }),
+      );
+      // /join stays on the prefixed baseUrl; the socket path rides along.
+      expect(vi.mocked(authenticateFoundry)).toHaveBeenCalledWith(
+        'https://host.example/foundry',
+        'gm',
+        'secret',
+        '/foundry/socket.io/',
+      );
     });
 
     it('reports disconnected once the socket drops without disconnect()', async () => {
@@ -1108,10 +1694,20 @@ describe('FoundryClient', () => {
         baseUrl: 'http://localhost:30000',
         apiKey: 'test-api-key',
       });
-      mockAxiosInstance.get.mockResolvedValue({ status: 200, data: {} });
+      mockAxiosInstance.get.mockResolvedValue({ status: 200, data: { success: true, data: {} } });
 
       await restClient.connect();
       expect(restClient.isConnected()).toBe(true);
+    });
+  });
+
+  describe('searchWorld', () => {
+    it('delegates to the world search and returns empty results without a snapshot', () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const results = client.searchWorld('silver key');
+      expect(results.actors).toEqual([]);
+      expect(results.journals).toEqual([]);
+      expect(results.matchDetails.actors).toEqual({});
     });
   });
 });

@@ -140,9 +140,14 @@ lint-fix:
 check-types:
     bunx tsc --noEmit
 
+# Type-check scripts/ too: tsconfig.json includes only src/ (#266)
+[group: "quality"]
+check-types-scripts:
+    bunx tsc --noEmit -p tsconfig.scripts.json
+
 # Run all quality checks (lint, types, tests)
 [group: "quality"]
-qa: lint check-types test
+qa: lint check-types check-types-scripts test-coverage
 
 ########## Documentation ##########
 
@@ -182,7 +187,9 @@ setup-env:
     LOG_LEVEL=info
     ENVEOF
     # Remove leading whitespace from heredoc
-    sed -i '' 's/^    //' .env
+    # `-i.bak` (not `-i ''`) so this recipe also runs on Linux/CI.
+    sed -i.bak 's/^    //' .env
+    rm -f .env.bak
     echo ".env file created - update with your settings"
 
 # Run the interactive setup wizard
@@ -202,7 +209,7 @@ setup-dev: install setup-env install-playwright
 [confirm("This will update all dependencies. Continue?")]
 update-deps:
     bun update
-    bun pm audit || true
+    bun audit || true
 
 # Check for outdated dependencies
 [group: "maintenance"]

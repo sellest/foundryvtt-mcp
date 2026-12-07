@@ -56,6 +56,51 @@ describe('handleSearchActors', () => {
     expect(text).toContain('**Results:** 2/2');
   });
 
+  it('preserves zero current and maximum HP and level in actor search results', async () => {
+    const actors: FoundryActor[] = [
+      buildActor({ name: 'Fallen Hero', hp: { value: 0, max: 25 } }),
+      buildActor({ name: 'Zero HP Creature', level: 0, hp: { value: 0, max: 0 } }),
+    ];
+    const client = {
+      searchActors: vi.fn().mockResolvedValue({
+        actors,
+        total: 2,
+        page: 1,
+        limit: 10,
+      } satisfies ActorSearchResult),
+    } as unknown as FoundryClient;
+
+    const result = await handleSearchActors({ query: '' }, client);
+    const text = getText(result);
+
+    expect(text).toContain('**Fallen Hero** (actor_id: actor-1) (character) - Level 3 - HP: 0/25');
+    expect(text).toContain(
+      '**Zero HP Creature** (actor_id: actor-1) (character) - Level 0 - HP: 0/0',
+    );
+    expect(text).not.toContain('HP: Unknown');
+  });
+
+  it('renders a present HP value with a missing maximum as Unknown in search results', async () => {
+    const actors: FoundryActor[] = [
+      buildActor({ name: 'Wounded', hp: { value: 20, max: undefined } }),
+    ];
+    const client = {
+      searchActors: vi.fn().mockResolvedValue({
+        actors,
+        total: 1,
+        page: 1,
+        limit: 10,
+      } satisfies ActorSearchResult),
+    } as unknown as FoundryClient;
+
+    const result = await handleSearchActors({ query: '' }, client);
+    const text = getText(result);
+
+    expect(text).toContain(
+      '**Wounded** (actor_id: actor-1) (character) - Level 3 - HP: 20/Unknown',
+    );
+  });
+
   it('passes through type filter when supplied', async () => {
     const searchResult: ActorSearchResult = { actors: [], total: 0, page: 1, limit: 5 };
     const client = {
@@ -109,6 +154,27 @@ describe('handleSearchActors', () => {
     expect(text).toContain('HP: Unknown/Unknown');
   });
 
+  it('labels an HP maximum the game system derives client-side (#308)', async () => {
+    const actors: FoundryActor[] = [
+      buildActor({ name: 'Source Paladin', hp: { value: 51 }, derivedUnavailable: ['hpMax'] }),
+    ];
+    const client = {
+      searchActors: vi.fn().mockResolvedValue({
+        actors,
+        total: 1,
+        page: 1,
+        limit: 10,
+      } satisfies ActorSearchResult),
+    } as unknown as FoundryClient;
+
+    const text = getText(await handleSearchActors({ query: '' }, client));
+
+    expect(text).toContain(
+      '**Source Paladin** (actor_id: actor-1) (character) - Level 3 - HP: 51 (max not available in Socket.IO mode)',
+    );
+    expect(text).not.toContain('Unknown');
+  });
+
   it('wraps client errors in McpError', async () => {
     const client = {
       searchActors: vi.fn().mockRejectedValue(new Error('boom')),
@@ -136,6 +202,56 @@ describe('handleGetActorDetails', () => {
     expect(text).toContain('**Armor Class:** 15');
     expect(text).toContain('**STR:** 16 (+3)');
     expect(text).toContain('**DEX:** 14 (+2)');
+  });
+
+  it('preserves zero HP, maximum HP, armor class and level in actor details', async () => {
+    const actor = buildActor({
+      name: 'Unconscious Hero',
+      level: 0,
+      hp: { value: 0, max: 0 },
+      ac: { value: 0 },
+    });
+    const client = {
+      getActor: vi.fn().mockResolvedValue(actor),
+    } as unknown as FoundryClient;
+
+    const result = await handleGetActorDetails({ actorId: actor._id }, client);
+    const text = getText(result);
+
+    expect(text).toContain('**Level:** 0');
+    expect(text).toContain('**Hit Points:** 0/0');
+    expect(text).toContain('**Armor Class:** 0');
+    expect(text).not.toContain('**Hit Points:** Unknown');
+  });
+
+  it('uses Unknown for missing numeric stats without masking zero values', async () => {
+    const actor = buildActor({
+      level: undefined,
+      hp: undefined,
+      ac: undefined,
+    });
+    const client = {
+      getActor: vi.fn().mockResolvedValue(actor),
+    } as unknown as FoundryClient;
+
+    const result = await handleGetActorDetails({ actorId: actor._id }, client);
+    const text = getText(result);
+
+    expect(text).toContain('**Level:** Unknown');
+    expect(text).toContain('**Hit Points:** Unknown/Unknown');
+    expect(text).toContain('**Armor Class:** Unknown');
+  });
+
+  it('renders a present HP value with a missing maximum as Unknown in actor details', async () => {
+    const actor = buildActor({ hp: { value: 20, max: undefined } });
+    const client = {
+      getActor: vi.fn().mockResolvedValue(actor),
+    } as unknown as FoundryClient;
+
+    const result = await handleGetActorDetails({ actorId: actor._id }, client);
+    const text = getText(result);
+
+    expect(text).toContain('**Hit Points:** 20/Unknown');
   });
 
   it('throws McpError with InvalidParams when actorId is missing', async () => {
@@ -180,11 +296,81 @@ describe('handleGetActorDetails', () => {
     expect(text).toContain('**STR:** 8 (-1)');
   });
 
+  describe('values the game system derives client-side (#308)', () => {
+    const LABEL = 'not available in Socket.IO mode (computed client-side by the game system)';
+
+    it('labels an unavailable armor class instead of printing Unknown', async () => {
+      const actor = buildActor({ ac: undefined, derivedUnavailable: ['ac'] });
+      const client = { getActor: vi.fn().mockResolvedValue(actor) } as unknown as FoundryClient;
+
+      const text = getText(await handleGetActorDetails({ actorId: actor._id }, client));
+
+      expect(text).toContain(`**Armor Class:** ${LABEL}`);
+      expect(text).not.toContain('**Armor Class:** Unknown');
+    });
+
+    it('labels an unavailable HP maximum and keeps the current HP', async () => {
+      const actor = buildActor({ hp: { value: 51 }, derivedUnavailable: ['hpMax'] });
+      const client = { getActor: vi.fn().mockResolvedValue(actor) } as unknown as FoundryClient;
+
+      const text = getText(await handleGetActorDetails({ actorId: actor._id }, client));
+
+      expect(text).toContain(`**Hit Points:** 51, max ${LABEL}`);
+    });
+
+    it('prints the proficiency bonus when it is known', async () => {
+      const actor = buildActor({ level: 10, attributes: { prof: 4 } });
+      const client = { getActor: vi.fn().mockResolvedValue(actor) } as unknown as FoundryClient;
+
+      const text = getText(await handleGetActorDetails({ actorId: actor._id }, client));
+
+      expect(text).toContain('**Proficiency Bonus:** +4');
+    });
+
+    it('omits the proficiency bonus line when it is not known', async () => {
+      const actor = buildActor();
+      const client = { getActor: vi.fn().mockResolvedValue(actor) } as unknown as FoundryClient;
+
+      const text = getText(await handleGetActorDetails({ actorId: actor._id }, client));
+
+      expect(text).not.toContain('Proficiency Bonus');
+    });
+  });
+
   it('wraps fetch errors in McpError', async () => {
     const client = {
       getActor: vi.fn().mockRejectedValue(new Error('not found')),
     } as unknown as FoundryClient;
 
     await expect(handleGetActorDetails({ actorId: 'actor-1' }, client)).rejects.toThrow(McpError);
+  });
+});
+
+describe('handleGetActorDetails saving throws (REST bridge augment)', () => {
+  it('lists save totals when the actor carries them', async () => {
+    const client = {
+      getActor: vi.fn().mockResolvedValue(
+        buildActor({
+          abilities: {
+            str: { value: 16, mod: 3, save: 5 },
+            dex: { value: 14, mod: 2, save: -1 },
+          },
+        }),
+      ),
+    } as unknown as FoundryClient;
+
+    const text = getText(await handleGetActorDetails({ actorId: 'actor-1' }, client));
+
+    expect(text).toContain('**Saving Throws:** STR +5, DEX -1');
+  });
+
+  it('omits the line when no save total is known (Socket.IO source data)', async () => {
+    const client = {
+      getActor: vi.fn().mockResolvedValue(buildActor()),
+    } as unknown as FoundryClient;
+
+    const text = getText(await handleGetActorDetails({ actorId: 'actor-1' }, client));
+
+    expect(text).not.toContain('Saving Throws');
   });
 });

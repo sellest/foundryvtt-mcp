@@ -39,7 +39,7 @@ export interface FoundryActor {
   data?: Record<string, unknown>;
   // Common actor properties
   hp?: {
-    value: number;
+    value?: number;
     max?: number;
     temp?: number;
   };
@@ -71,7 +71,17 @@ export interface FoundryActor {
   currency?: Record<string, number>;
   biography?: string;
   notes?: string;
+  /**
+   * Displayed values the game system computes client-side (dnd5e
+   * `prepareData`) that the source data did not carry, so no exact value
+   * exists. Set only by the Socket.IO mapper; handlers print a label for
+   * these instead of `Unknown` (#308).
+   */
+  derivedUnavailable?: DerivedActorField[];
 }
+
+/** A displayed {@link FoundryActor} value that can be derived-and-absent. */
+export type DerivedActorField = 'ac' | 'hpMax';
 
 /**
  * Represents an item (weapon, armor, spell, etc.) in FoundryVTT
@@ -469,7 +479,8 @@ export interface FoundryCombat {
  *   total: 18,
  *   breakdown: '13 + 5',
  *   reason: 'Sword attack',
- *   timestamp: '2024-01-15T10:30:00Z'
+ *   timestamp: '2024-01-15T10:30:00Z',
+ *   source: 'server'
  * };
  * ```
  */
@@ -479,6 +490,13 @@ export interface DiceRoll {
   breakdown: string;
   reason?: string;
   timestamp: string;
+  /**
+   * Where the roll was evaluated: `'server'` when FoundryVTT's own `Roll`
+   * engine produced it over the REST transport, `'local'` when this MCP server
+   * rolled it itself — always on the Socket.IO transport, and on REST when the
+   * server call failed and fell back (#254).
+   */
+  source: 'server' | 'local';
 }
 
 export interface FoundryUser {
@@ -581,6 +599,11 @@ export interface CompendiumSearchResult {
   limit: number;
   restAvailable: boolean;
   nextCursor: string | null;
+  /**
+   * Why `restAvailable` is false when a bridge is configured but the call
+   * failed (dual mode); absent when no bridge is configured.
+   */
+  unavailableReason?: string;
 }
 
 /**

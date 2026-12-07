@@ -1,12 +1,10 @@
 # Documentation Automation Setup
 
-This repository includes several GitHub Actions workflows for automated documentation generation and deployment.
+This repository builds and deploys its documentation with one GitHub Actions workflow, `docs.yml`.
 
-## 📋 Available Workflows
+## 📋 Workflow
 
-### 1. `docs.yml` - GitHub Pages Deployment
-**Recommended for public repositories**
-
+### `docs.yml` - GitHub Pages Deployment
 - ✅ Deploys to GitHub Pages automatically
 - ✅ Validates the docs build on pull requests (build only, no deploy)
 - ✅ Clean URLs (e.g., `https://username.github.io/repo/`)
@@ -28,49 +26,21 @@ This repository includes several GitHub Actions workflows for automated document
 > this workflow never reports a status at all and a required check would wait
 > forever. `deploy` is additionally *skipped* on pull requests by design.
 
-### 2. `update-docs.yml` - Repository Commit
-**Works for all repositories (public/private)**
-
-- ✅ Works without GitHub Pages
-- ✅ Documentation stored in repository
-- ✅ Version-controlled docs
-- ✅ Browse docs directly in GitHub
-- ❌ Larger repository size
-- ❌ No clean hosting URL
-
-**Setup:**
-- No additional setup required
-- Automatically commits to `docs/` folder
-
-### 3. `setup-docs.yml` - One-time Setup
-**Initial setup helper**
-
-- Generates initial documentation
-- Creates `.nojekyll` file for GitHub Pages
-- Provides setup instructions
-
 ## 🚀 Quick Start
 
-### Option A: Use GitHub Pages (Recommended)
-1. Run the setup workflow manually:
-   - Go to **Actions** → **Setup Documentation Site** → **Run workflow**
-2. Enable GitHub Pages:
+### Use GitHub Pages
+1. Enable GitHub Pages:
    - Go to **Settings** → **Pages**
    - Set Source to "GitHub Actions"
-3. Documentation will be available at `https://[username].github.io/[repository]/`
-
-### Option B: Repository-only Documentation
-1. The `update-docs.yml` workflow is already active
-2. Documentation will be automatically updated in the `docs/` folder
-3. Browse documentation by navigating to the `docs/` folder in GitHub
+2. Documentation will be available at `https://[username].github.io/[repository]/`
 
 ## 🔧 Customization
 
 ### Modify Documentation Generation
-Edit the TypeDoc command in the workflows:
+Edit the TypeDoc command in `docs.yml`:
 ```yaml
 npx typedoc src/foundry/client.ts src/foundry/types.ts src/config/index.ts src/utils/logger.ts \
-  --out docs \
+  --out build/docs \
   --name "Your Custom Title" \
   --readme README.md \
   --skipErrorChecking \
@@ -78,7 +48,7 @@ npx typedoc src/foundry/client.ts src/foundry/types.ts src/config/index.ts src/u
 ```
 
 ### Change Trigger Conditions
-Modify the `on:` section in workflow files:
+Modify the `on:` section in `docs.yml`:
 ```yaml
 on:
   push:
@@ -108,17 +78,22 @@ npm run docs:serve  # Generate and serve locally
 ```
 .github/
 ├── workflows/
-│   ├── docs.yml           # GitHub Pages deployment
-│   ├── update-docs.yml    # Repository commit workflow
-│   └── setup-docs.yml     # One-time setup helper
+│   └── docs.yml           # GitHub Pages deployment
 └── DOCUMENTATION.md       # This file
 
-docs/                      # Generated documentation
+build/docs/                # Generated TypeDoc site (gitignored; built and deployed by docs.yml)
 ├── index.html             # Main documentation page
 ├── classes/               # Class documentation
 ├── interfaces/            # Interface documentation
 └── ...                    # Other generated files
+
+docs/                      # Hand-written docs, committed: ADRs, PRDs, PRPs, guides, blueprint
 ```
+
+TypeDoc must never write into `docs/`: its `cleanOutputDir` option defaults to
+`true` and would delete the hand-written files there. `typedoc.json`, the
+`docs` script in `package.json`, and `docs.yml` all use `build/docs`, and
+`src/__tests__/docs-output.test.ts` fails if they drift apart.
 
 ## 🔍 Troubleshooting
 
@@ -129,7 +104,7 @@ validates the docs build and never deploys. A skipped job does not fail the
 workflow, so the run is green on `build` alone.
 
 ### Documentation Not Updating
-1. Check that workflows have proper permissions. `docs.yml` scopes them per job:
+1. Check that `docs.yml` has the permissions it needs. It scopes them per job:
    `build` gets `contents: read` + `pages: write` (needed by
    `actions/configure-pages`), `deploy` gets `contents: read` + `pages: write` +
    `id-token: write` (needed by `actions/deploy-pages`).
@@ -137,12 +112,14 @@ workflow, so the run is green on `build` alone.
 3. Review workflow logs in the Actions tab
 
 ### GitHub Pages Not Working
-1. Verify Pages is enabled in repository settings
+1. Verify Pages is enabled in repository settings with Source set to "GitHub Actions".
+   In the legacy "Deploy from a branch" mode, Pages publishes `main:/docs`, which
+   holds no `index.html`, so the site root returns 404.
 2. Check that `docs.yml` workflow completed successfully
 3. Ensure repository is public (for free GitHub accounts)
 
 ### TypeScript Errors
-The workflows use `--skipErrorChecking` to handle incomplete files. If you need stricter checking:
+`docs.yml` uses `--skipErrorChecking` to handle incomplete files. If you need stricter checking:
 1. Remove the `--skipErrorChecking` flag
 2. Fix any TypeScript compilation errors
 3. Or exclude problematic files with `--exclude`
