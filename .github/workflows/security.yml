@@ -33,8 +33,15 @@ jobs:
       # typedoc only globs this repo's own config and entry points.
       # src/__tests__/audit-ignore-tripwire.test.ts fails once typedoc stops
       # requiring minimatch < 11, or another package starts to; then drop this.
+      #
+      # GHSA-c859-jr93-m5j4 (minimatch <= 11.0.7, escape() output matches more or
+      # less than the literal input) is ignored for the same typedoc path: the
+      # bug is only in the standalone escape() export, which minimatch's own
+      # matching and typedoc never call, and no patched 10.x exists. The same
+      # test file fails once typedoc resolves a fixed minimatch, or another
+      # package resolves a vulnerable one.
       - name: Audit dependencies
-        run: bun audit --audit-level=moderate --ignore=GHSA-g3hv-75wg-m249
+        run: bun audit --audit-level=moderate --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4
 
   # Deterministic secret scan. No actor gate, so bot PRs (Renovate,
   # release-please) are scanned too. Pull requests scan the PR's commits,
