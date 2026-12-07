@@ -18,28 +18,28 @@ export async function handleSearchWorld(
     if (results.actors.length > 0) {
       const items = results.actors
         .slice(0, limit)
-        .map((a) => `  - ${a.name} (${a.type})`)
+        .map((a) => `  - ${a.name} (actor_id: ${a._id}) (${a.type})`)
         .join('\n');
       sections.push(`**Actors** (${results.actors.length})\n${items}`);
     }
     if (results.items.length > 0) {
       const items = results.items
         .slice(0, limit)
-        .map((i) => `  - ${i.name} (${i.type})`)
+        .map((i) => `  - ${i.name} (item_id: ${i._id}) (${i.type})`)
         .join('\n');
       sections.push(`**Items** (${results.items.length})\n${items}`);
     }
     if (results.scenes.length > 0) {
       const items = results.scenes
         .slice(0, limit)
-        .map((s) => `  - ${s.name}${s.active ? ' [ACTIVE]' : ''}`)
+        .map((s) => `  - ${s.name} (scene_id: ${s._id})${s.active ? ' [ACTIVE]' : ''}`)
         .join('\n');
       sections.push(`**Scenes** (${results.scenes.length})\n${items}`);
     }
     if (results.journals.length > 0) {
       const items = results.journals
         .slice(0, limit)
-        .map((j) => `  - ${j.name}`)
+        .map((j) => `  - ${j.name} (journal_id: ${j._id})`)
         .join('\n');
       sections.push(`**Journals** (${results.journals.length})\n${items}`);
     }

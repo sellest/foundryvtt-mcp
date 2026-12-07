@@ -59,6 +59,16 @@ const broadcast = (over: Partial<DocumentBroadcast> = {}): DocumentBroadcast => 
 });
 
 describe('parseDocumentBroadcast', () => {
+  it('ignores compendium changes rather than applying coincident IDs to world items', () => {
+    expect(
+      parseDocumentBroadcast({
+        type: 'Item',
+        action: 'update',
+        result: [{ _id: ITEM_ID, name: 'Pack item' }],
+        operation: { pack: 'dnd5e.items' },
+      }),
+    ).toBeNull();
+  });
   it('parses a top-level broadcast', () => {
     expect(
       parseDocumentBroadcast({
@@ -151,6 +161,29 @@ describe('applyDocumentBroadcast — top-level documents', () => {
     ).toBe(false);
   });
 
+  it('expands dot-path updates and Foundry deletion keys without losing sibling fields', () => {
+    const world = buildWorldData();
+    applyDocumentBroadcast(world, {
+      type: 'Actor',
+      action: 'update',
+      result: [
+        {
+          _id: ACTOR_ID,
+          'system.attributes.hp.value': 12,
+          'system.resources.primary': { value: 1, max: 3 },
+        },
+      ],
+    });
+    applyDocumentBroadcast(world, {
+      type: 'Actor',
+      action: 'update',
+      result: [{ _id: ACTOR_ID, 'system.resources.primary.-=value': null }],
+    });
+    expect(world.actors[0].system.attributes).toEqual({ hp: { value: 12, max: 40 } });
+    expect(world.actors[0].system.resources).toEqual({ primary: { max: 3 } });
+    expect(Object.keys(world.actors[0])).not.toContain('system.attributes.hp.value');
+  });
+
   it('ignores document types the cache does not model', () => {
     const world = buildWorldData();
     expect(applyDocumentBroadcast(world, broadcast({ type: 'Setting' }))).toBe(false);
@@ -162,6 +195,22 @@ describe('applyDocumentBroadcast — top-level documents', () => {
 // because an object literal's `__proto__` sets the prototype instead of
 // creating an own key — which would not reproduce the attack.
 describe('applyDocumentBroadcast — prototype pollution', () => {
+  it('rejects unsafe segments inside dotted paths', () => {
+    const world = buildWorldData();
+    applyDocumentBroadcast(world, {
+      type: 'Actor',
+      action: 'update',
+      result: [
+        {
+          _id: ACTOR_ID,
+          'system.__proto__.polluted': true,
+          'constructor.prototype.polluted': true,
+        },
+      ],
+    });
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+    expect(world.actors[0].system).not.toHaveProperty('polluted');
+  });
   afterEach(() => {
     // Fail loudly rather than leaking a poisoned prototype into later tests.
     delete (Object.prototype as Record<string, unknown>).polluted;

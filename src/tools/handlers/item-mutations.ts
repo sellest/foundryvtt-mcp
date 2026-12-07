@@ -73,18 +73,20 @@ _Canonical target: D&D 5e v4+ activity schema._`,
 }
 
 /**
- * Handles applying a JSON merge patch to an item's `system` data. Supports
- * nested paths (e.g. `activities.{id}.consumption.targets`).
+ * Updates document-level name/img and/or applies a JSON merge patch to an
+ * item's `system` data (e.g. `activities.{id}.consumption.targets`).
  */
 export async function handleUpdateActorItem(
   args: {
     actorId: string;
     itemId: string;
-    patch: Record<string, unknown>;
+    patch?: Record<string, unknown>;
+    name?: string;
+    img?: string;
   },
   foundryClient: FoundryClient,
 ) {
-  const { actorId, itemId, patch } = args;
+  const { actorId, itemId, patch, name, img } = args;
 
   if (!actorId || typeof actorId !== 'string') {
     throw new McpError(ErrorCode.InvalidParams, 'actorId is required and must be a string');
@@ -92,12 +94,34 @@ export async function handleUpdateActorItem(
   if (!itemId || typeof itemId !== 'string') {
     throw new McpError(ErrorCode.InvalidParams, 'itemId is required and must be a string');
   }
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new McpError(ErrorCode.InvalidParams, 'patch is required and must be an object');
+  if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) {
+    throw new McpError(ErrorCode.InvalidParams, 'patch must be an object');
+  }
+  if (name !== undefined && (typeof name !== 'string' || !name.trim())) {
+    throw new McpError(ErrorCode.InvalidParams, 'name must be a non-empty string');
+  }
+  if (img !== undefined && typeof img !== 'string') {
+    throw new McpError(ErrorCode.InvalidParams, 'img must be a string');
+  }
+  if (patch === undefined && name === undefined && img === undefined) {
+    throw new McpError(ErrorCode.InvalidParams, 'Provide at least one of patch, name or img');
   }
 
   return withToolError('update item', async () => {
-    const updatedItem = await foundryClient.updateActorItem(actorId, itemId, patch);
+    const fields: { name?: string; img?: string } = {};
+    if (name !== undefined) {
+      fields.name = name;
+    }
+    if (img !== undefined) {
+      fields.img = img;
+    }
+    const updatedItem = Object.keys(fields).length
+      ? await foundryClient.updateActorItem(actorId, itemId, patch, fields)
+      : await foundryClient.updateActorItem(actorId, itemId, patch);
+    const patchedKeys = [
+      ...Object.keys(fields),
+      ...Object.keys(patch ?? {}).map((key) => `system.${key}`),
+    ];
 
     return {
       content: [
@@ -107,9 +131,9 @@ export async function handleUpdateActorItem(
 **Actor:** ${actorId}
 **Item:** ${updatedItem.name} (${updatedItem.type})
 **Item ID:** ${updatedItem._id}
-**Patched keys:** ${Object.keys(patch).join(', ') || '(none)'}
+**Patched keys:** ${patchedKeys.join(', ') || '(none)'}
 
-_JSON merge patch applied to item.system. Canonical target: D&D 5e v4+ activity schema (e.g. activities.{id}.consumption.targets)._`,
+_name/img update the item document; patch is a JSON merge patch applied to item.system. Canonical target: D&D 5e v4+ activity schema (e.g. activities.{id}.consumption.targets)._`,
         },
       ],
     };

@@ -4,6 +4,7 @@
 
 // Export tool and resource definitions
 export { getAllTools } from './definitions.js';
+export * from './handlers/actor-items.js';
 export * from './handlers/actors.js';
 export * from './handlers/chat.js';
 export * from './handlers/combat.js';

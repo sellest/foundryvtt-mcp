@@ -40,7 +40,7 @@ export interface FoundryActor {
   // Common actor properties
   hp?: {
     value: number;
-    max: number;
+    max?: number;
     temp?: number;
   };
   ac?: {
