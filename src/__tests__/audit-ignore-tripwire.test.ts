@@ -144,3 +144,156 @@ describe('bun audit --ignore tripwire (#247)', () => {
     });
   });
 });
+
+/**
+ * Second exception on the same step: GHSA-c859-jr93-m5j4 (minimatch <= 11.0.7,
+ * `minimatch.escape()` output can match more or less than its literal input).
+ * The bug is in the standalone `escape()` export only; minimatch's own matching
+ * never calls it, and typedoc imports just the `Minimatch` class. So typedoc's
+ * pinned minimatch 10 is unaffected, and no patched 10.x exists to move it to.
+ *
+ * This advisory reaches into 11.x, so the check is on the copy each package
+ * resolves in bun.lock, not on the range it declares.
+ *
+ * Resolutions when this test fails:
+ * - typedoc no longer resolves a minimatch <= 11.0.7: remove
+ *   `--ignore=GHSA-c859-jr93-m5j4` from security.yml. Updating the test instead
+ *   leaves a stale exception in CI.
+ * - another package resolves minimatch <= 11.0.7: bump or override it.
+ */
+const ESCAPE_ADVISORY = 'GHSA-c859-jr93-m5j4';
+/** Last version inside the advisory's range. */
+const ESCAPE_LAST_VULNERABLE: readonly number[] = [11, 0, 7];
+
+function isEscapeVulnerable(version: string): boolean {
+  const parts = version.split(/[.+-]/).slice(0, 3).map(Number);
+  for (const [index, limit] of ESCAPE_LAST_VULNERABLE.entries()) {
+    const part = parts[index] ?? 0;
+    if (part !== limit) {
+      return part < limit;
+    }
+  }
+  return true;
+}
+
+/**
+ * Packages that resolve a minimatch copy inside the advisory's range. A package
+ * at lock key K uses `K/minimatch` when the lock has one, else the hoisted copy.
+ */
+function escapeVulnerableMinimatchUsers(lockText: string): string[] {
+  const { packages } = parseBunLock(lockText);
+  const versionAt = (key: string): string | undefined => {
+    const ident = packages[key]?.[0];
+    return ident?.startsWith('minimatch@') ? ident.slice('minimatch@'.length) : undefined;
+  };
+  const users = Object.entries(packages).flatMap(([key, [ident, , meta]]) => {
+    if (ident.startsWith('minimatch@')) {
+      return [];
+    }
+    if (!(meta?.dependencies?.minimatch ?? meta?.optionalDependencies?.minimatch)) {
+      return [];
+    }
+    const version = versionAt(`${key}/minimatch`) ?? versionAt('minimatch');
+    return version !== undefined && isEscapeVulnerable(version)
+      ? [ident.slice(0, ident.lastIndexOf('@'))]
+      : [];
+  });
+  return [...new Set(users)].sort();
+}
+
+/** Reasons the escape-advisory `--ignore` is no longer justified; empty while it still is. */
+function staleEscapeIgnoreProblems(workflow: string, lockText: string): string[] {
+  if (!ignoredAdvisories(workflow).includes(ESCAPE_ADVISORY)) {
+    return [];
+  }
+  const users = escapeVulnerableMinimatchUsers(lockText);
+  const problems: string[] = [];
+  if (!users.includes(EXPECTED_DEPENDENT)) {
+    problems.push(
+      `${EXPECTED_DEPENDENT} no longer resolves minimatch <= 11.0.7: remove ` +
+        `--ignore=${ESCAPE_ADVISORY} from .github/workflows/security.yml`,
+    );
+  }
+  const others = users.filter((name) => name !== EXPECTED_DEPENDENT);
+  if (others.length > 0) {
+    problems.push(
+      `minimatch <= 11.0.7 is also resolved by ${others.join(', ')}; ` +
+        `--ignore=${ESCAPE_ADVISORY} would hide that path, so bump or override it`,
+    );
+  }
+  return problems;
+}
+
+describe(`bun audit --ignore tripwire (${ESCAPE_ADVISORY})`, () => {
+  const workflow = repoFile('.github/workflows/security.yml');
+  const lock = repoFile('bun.lock');
+
+  it(`security.yml ignores ${ESCAPE_ADVISORY} on the bun audit step, so this tripwire is armed`, () => {
+    expect(ignoredAdvisories(workflow)).toContain(ESCAPE_ADVISORY);
+  });
+
+  it(`the ignore is still justified: only ${EXPECTED_DEPENDENT} resolves minimatch <= 11.0.7`, () => {
+    expect(staleEscapeIgnoreProblems(workflow, lock)).toEqual([]);
+  });
+
+  describe('meta: the check fires on constructed inputs', () => {
+    const ignoringWorkflow = `        run: bun audit --audit-level=moderate --ignore=${ADVISORY} --ignore=${ESCAPE_ADVISORY}`;
+    /** `copies` maps lock keys ("minimatch", "glob/minimatch") to resolved versions. */
+    const lockWith = (dependents: string[], copies: Record<string, string>): string => {
+      const entries = [
+        ...dependents.map(
+          (name) =>
+            `    "${name}": ["${name}@1.0.0", "", { "dependencies": { "minimatch": "*", }, }, "sha512-x"],\n`,
+        ),
+        ...Object.entries(copies).map(
+          ([key, version]) => `    "${key}": ["minimatch@${version}", "", {}, "sha512-x"],\n`,
+        ),
+      ];
+      return `{\n  "lockfileVersion": 1,\n  "packages": {\n${entries.join('')}  },\n}\n`;
+    };
+
+    it('reads both advisories from separate --ignore flags', () => {
+      expect(ignoredAdvisories(ignoringWorkflow)).toEqual([ADVISORY, ESCAPE_ADVISORY]);
+    });
+
+    it('treats 11.0.7 as vulnerable and 11.0.8 as fixed', () => {
+      expect(isEscapeVulnerable('10.2.6')).toBe(true);
+      expect(isEscapeVulnerable('11.0.7')).toBe(true);
+      expect(isEscapeVulnerable('11.0.8')).toBe(false);
+      expect(isEscapeVulnerable('12.0.0')).toBe(false);
+    });
+
+    it('passes while typedoc alone uses the vulnerable hoisted copy', () => {
+      expect(
+        staleEscapeIgnoreProblems(
+          ignoringWorkflow,
+          lockWith(['typedoc', 'glob'], { minimatch: '10.2.6', 'glob/minimatch': '11.0.9' }),
+        ),
+      ).toEqual([]);
+    });
+
+    it('fires when another package falls back to the vulnerable hoisted copy', () => {
+      const problems = staleEscapeIgnoreProblems(
+        ignoringWorkflow,
+        lockWith(['typedoc', 'glob'], { minimatch: '10.2.6' }),
+      );
+      expect(problems).toEqual([expect.stringContaining('also resolved by glob;')]);
+    });
+
+    it('fires when another package nests a vulnerable 11.x copy', () => {
+      const problems = staleEscapeIgnoreProblems(
+        ignoringWorkflow,
+        lockWith(['typedoc', 'glob'], { minimatch: '10.2.6', 'glob/minimatch': '11.0.5' }),
+      );
+      expect(problems).toEqual([expect.stringContaining('also resolved by glob;')]);
+    });
+
+    it('fires once typedoc resolves a fixed minimatch', () => {
+      const problems = staleEscapeIgnoreProblems(
+        ignoringWorkflow,
+        lockWith(['typedoc'], { minimatch: '11.0.10' }),
+      );
+      expect(problems).toEqual([expect.stringContaining(`remove --ignore=${ESCAPE_ADVISORY}`)]);
+    });
+  });
+});
