@@ -593,3 +593,32 @@ describe('get_actor_items', () => {
     );
   });
 });
+
+describe('get_actor_items NPC description sanitizing', () => {
+  it('leaves no tag behind when markup is nested to survive a single pass', async () => {
+    const npc: WorldActor = {
+      _id: ID,
+      name: 'Cultist',
+      type: 'npc',
+      system: {},
+      items: [
+        {
+          _id: 'feat',
+          name: 'Dark Rite',
+          type: 'feat',
+          system: {
+            description:
+              '<p>Before</p><scr<script>x</script>ipt>alert(1)</script><!<!-- -->-- hidden --><b>After</b>',
+          },
+        },
+      ],
+    };
+    const { content } = await handleGetActorItems({ actor_id: ID }, clientFor(npc));
+    const text = content[0]?.text ?? '';
+    expect(text).toContain('Before');
+    expect(text).toContain('After');
+    expect(text).not.toMatch(/<\s*\/?\s*script/i);
+    expect(text).not.toContain('<!--');
+    expect(text).not.toMatch(/<[a-z!/][^>]*>/i);
+  });
+});

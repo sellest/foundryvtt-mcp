@@ -70,11 +70,20 @@ function plainText(html: string): string {
     rdquo: '”',
     ldquo: '“',
   };
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<\/?(?:p|div|br|li|h[1-6]|tr|td|th)\b[^>]*>/gi, ' ')
-    .replace(/<[^>]*>/g, '')
+  // Repeat until stable: one pass can leave markup behind when it is nested
+  // (e.g. "<scr<script>…</script>ipt>"), so a single replace is not enough.
+  let text = html;
+  let previous: string;
+  do {
+    previous = text;
+    text = text
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<\/?(?:p|div|br|li|h[1-6]|tr|td|th)\b[^>]*>/gi, ' ')
+      .replace(/<[^>]*>/g, '');
+  } while (text !== previous);
+  // Entities are decoded last, so escaped text such as "&lt;b&gt;" stays literal.
+  return text
     .replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (entity, key: string) => {
       if (!key.startsWith('#')) {
         return entities[key.toLowerCase()] ?? entity;
