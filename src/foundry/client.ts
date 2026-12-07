@@ -12,6 +12,8 @@ import { logger } from '../utils/logger.js';
 import { authenticateFoundry, sessionSocketOptions, socketOrigin } from './auth.js';
 import { type Capability, sourceOrder } from './capabilities.js';
 import { evaluateDiceFormula } from './dice-formula.js';
+// dnd5e-derived.js covers modifiers/level/prof; dnd5e-actor.js adds max HP and AC.
+import { deriveDnd5eArmorClass, deriveDnd5eCharacter } from './dnd5e-actor.js';
 import {
   abilityModifier,
   characterClassLevel,
@@ -64,6 +66,7 @@ import {
   parseDocumentBroadcast,
   parseDocumentBroadcastBatch,
   parseUserActivity,
+  type UserActivity,
 } from './world-cache.js';
 import { searchWorldDocuments, type WorldSearchResults } from './world-search.js';
 
@@ -400,6 +403,10 @@ export class FoundryClient {
   private worldData: WorldData | null = null;
   /** Set when the socket drops with a cache still loaded (#217). */
   private worldDataStale = false;
+  private refreshInFlight: Promise<void> | null = null;
+  private refreshEvents: Array<
+    { document: DocumentBroadcast } | { presence: UserActivity }
+  > | null = null;
   /**
    * Last observed outcome of a REST request: false once one failed to reach
    * the REST server at all (#217). Unused in Socket.IO mode.
@@ -873,6 +880,7 @@ export class FoundryClient {
     if (!this.worldData) {
       return;
     }
+    this.refreshEvents?.push({ document: broadcast });
 
     try {
       const applied = applyDocumentBroadcast(this.worldData, broadcast);
@@ -913,6 +921,7 @@ export class FoundryClient {
       return;
     }
 
+    this.refreshEvents?.push({ presence: activity });
     if (applyUserActivity(this.worldData, activity)) {
       logger.debug(
         `User ${activity.userId} is now ${activity.active ? 'active' : 'inactive'} (userActivity)`,
@@ -1050,29 +1059,59 @@ export class FoundryClient {
   /**
    * Re-emits 'world' on the existing socket to refresh the cached snapshot.
    *
-   * Registers a one-shot 'world' listener and cleans it up on every exit
-   * path (success, error, timeout) via `socket.off()` so that repeated
-   * refreshes over a long-running session do not leak listener handles.
+   * Foundry returns the snapshot via the emit acknowledgement, just as it
+   * does during the initial handshake, rather than a separate 'world' event.
    */
-  async refreshWorldData(): Promise<void> {
-    if (!this.socket?.connected) {
-      throw new Error('Not connected — cannot refresh world data');
+  refreshWorldData(): Promise<void> {
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
     }
+    if (!this.socket?.connected) {
+      return Promise.reject(new Error('Not connected — cannot refresh world data'));
+    }
+    const events: NonNullable<typeof this.refreshEvents> = [];
+    this.refreshEvents = events;
+    const refreshing = this.loadWorldSnapshot(this.socket, events).finally(() => {
+      if (this.refreshEvents === events) {
+        this.refreshEvents = null;
+      }
+      if (this.refreshInFlight === refreshing) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = refreshing;
+    return refreshing;
+  }
 
-    this.worldData = await new Promise<WorldData>((resolve, reject) => {
-      const cleanup = () => {
-        this.socket?.off('world', onWorld);
-      };
+  private async loadWorldSnapshot(
+    socket: Socket,
+    events: NonNullable<typeof this.refreshEvents>,
+  ): Promise<void> {
+    const snapshot = await new Promise<WorldData>((resolve, reject) => {
+      let settled = false;
 
       const timeoutId = setTimeout(() => {
-        cleanup();
+        settled = true;
         reject(new Error('Refresh timeout'));
       }, this.config.timeout ?? 15000);
 
       const onWorld = (data: WorldData) => {
-        cleanup();
+        if (settled) {
+          return;
+        }
+        settled = true;
         clearTimeout(timeoutId);
         try {
+          if (
+            !isRecord(data) ||
+            !Array.isArray(data.actors) ||
+            !Array.isArray(data.items) ||
+            !Array.isArray(data.scenes)
+          ) {
+            throw new Error(
+              'Invalid world data response: expected actors, items and scenes collections',
+            );
+          }
           const parsed = WorldDataSchema.safeParse(data);
           if (!parsed.success) {
             logger.warn('WorldData refresh failed schema validation — proceeding with raw data', {
@@ -1085,10 +1124,28 @@ export class FoundryClient {
         }
       };
 
-      this.socket?.once('world', onWorld);
-      this.socket?.emit('world');
+      try {
+        socket.emit('world', onWorld);
+      } catch (err) {
+        settled = true;
+        clearTimeout(timeoutId);
+        reject(err);
+      }
     });
 
+    if (this.socket !== socket || !socket.connected) {
+      throw new Error('Connection changed during world data refresh');
+    }
+    // Broadcasts and our own write acknowledgements may arrive while Foundry
+    // builds the snapshot. Replay them before exposing the replacement.
+    for (const event of events) {
+      if ('document' in event) {
+        applyDocumentBroadcast(snapshot, event.document);
+      } else {
+        applyUserActivity(snapshot, event.presence);
+      }
+    }
+    this.worldData = snapshot;
     this.worldDataStale = false;
     logger.info('World data refreshed', {
       actors: this.worldData.actors.length,
@@ -1158,7 +1215,9 @@ export class FoundryClient {
 
     const total = results.length;
     const limit = params.limit || 10;
-    const actors: FoundryActor[] = results.slice(0, limit).map(worldActorToFoundry);
+    const actors: FoundryActor[] = results
+      .slice(0, limit)
+      .map((actor) => worldActorToFoundry(actor, this.isDnd5eWorld()));
 
     return { actors, total, page: 1, limit };
   }
@@ -1185,7 +1244,7 @@ export class FoundryClient {
       throw new Error(`Actor not found: ${actorId}`);
     }
 
-    const actor = worldActorToFoundry(raw);
+    const actor = worldActorToFoundry(raw, this.isDnd5eWorld());
     if (this.preferred('actor-derived') !== 'rest') {
       return actor;
     }
@@ -1194,6 +1253,12 @@ export class FoundryClient {
       return mapRestActor(response.data, route);
     });
     return prepared ? overlayDerivedValues(actor, prepared) : actor;
+  }
+
+  /** True when the cached world runs the dnd5e system (`system` may be absent). */
+  private isDnd5eWorld(): boolean {
+    const system: unknown = this.worldData?.system;
+    return isRecord(system) && system.id === 'dnd5e';
   }
 
   /**
@@ -1440,6 +1505,12 @@ export class FoundryClient {
       );
     }
     const primary = responses.find((response) => !response.sideEffect);
+    // The server never broadcasts a write back to the socket that made it, so
+    // apply the primary ack to the cache here: the next read must see the write.
+    // Side effects are not applied; they still need refresh_world_data.
+    if (primary?.result) {
+      this.onDocumentBroadcast({ ...request, result: primary.result });
+    }
     return primary?.result ?? [];
   }
 
@@ -1486,12 +1557,14 @@ export class FoundryClient {
    * @param actorId - 16-char alphanumeric actor document id
    * @param itemId - 16-char alphanumeric item document id
    * @param patch - shallow/nested JSON merge patch applied to `item.system`
+   * @param fields - optional document-level name and image, outside `item.system`
    * @returns the updated item document
    */
   async updateActorItem(
     actorId: string,
     itemId: string,
-    patch: Record<string, unknown>,
+    patch?: Record<string, unknown>,
+    fields: Partial<Pick<FoundryItem, 'name' | 'img'>> = {},
   ): Promise<FoundryItem> {
     this.assertWriteable();
     if (!FOUNDRY_ID_PATTERN.test(actorId)) {
@@ -1500,8 +1573,30 @@ export class FoundryClient {
     if (!FOUNDRY_ID_PATTERN.test(itemId)) {
       throw new Error(`Invalid itemId format: ${itemId}`);
     }
+    if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) {
+      throw new Error('patch must be an object');
+    }
+    if (fields.name !== undefined && (typeof fields.name !== 'string' || !fields.name.trim())) {
+      throw new Error('name must be a non-empty string');
+    }
+    if (fields.img !== undefined && typeof fields.img !== 'string') {
+      throw new Error('img must be a string');
+    }
+    if (patch === undefined && fields.name === undefined && fields.img === undefined) {
+      throw new Error('Provide at least one of patch, name or img');
+    }
+    const update: Record<string, unknown> = { _id: itemId };
+    if (patch !== undefined) {
+      update.system = patch;
+    }
+    if (fields.name !== undefined) {
+      update.name = fields.name;
+    }
+    if (fields.img !== undefined) {
+      update.img = fields.img;
+    }
     const result = await this.modifyDocument('Item', 'update', {
-      updates: [{ _id: itemId, system: patch }],
+      updates: [update],
       parentUuid: `Actor.${actorId}`,
       diff: true,
       recursive: true,
@@ -2267,7 +2362,11 @@ export function worldInfoToFoundry(worldData: WorldData): FoundryWorld {
   };
 }
 
-export function worldActorToFoundry(a: WorldActor): FoundryActor {
+/**
+ * @param isDnd5e - also derive dnd5e max HP and AC that the source document
+ *   omits (computed client-side by the system's `prepareData`).
+ */
+export function worldActorToFoundry(a: WorldActor, isDnd5e = false): FoundryActor {
   const sys = a.system || {};
   const hpRaw = extractNested(sys, 'attributes', 'hp');
   const hp = isRecord(hpRaw) ? hpRaw : undefined;
@@ -2310,8 +2409,10 @@ export function worldActorToFoundry(a: WorldActor): FoundryActor {
     if (typeof hp.value === 'number') {
       hpObj.value = hp.value;
     }
-    if (typeof hp.max === 'number') {
-      hpObj.max = hp.max;
+    const hpMax =
+      typeof hp.max === 'number' ? hp.max : isDnd5e ? deriveDnd5eCharacter(a).hpMax : undefined;
+    if (hpMax !== undefined) {
+      hpObj.max = hpMax;
     }
     if (typeof hp.temp === 'number') {
       hpObj.temp = hp.temp;
@@ -2321,17 +2422,18 @@ export function worldActorToFoundry(a: WorldActor): FoundryActor {
 
   const derivedUnavailable: DerivedActorField[] = [];
 
-  if (hp && typeof hp.max !== 'number') {
+  if (hp && actor.hp?.max === undefined) {
     derivedUnavailable.push('hpMax');
   }
 
-  if (ac) {
-    const acValue = typeof ac.value === 'number' ? ac.value : flatArmorClass(ac);
-    if (acValue === undefined) {
-      derivedUnavailable.push('ac');
-    } else {
-      actor.ac = { value: acValue };
-    }
+  const acValue =
+    (ac && typeof ac.value === 'number' ? ac.value : undefined) ??
+    (ac ? flatArmorClass(ac) : undefined) ??
+    (isDnd5e ? deriveDnd5eArmorClass(a) : undefined);
+  if (acValue !== undefined) {
+    actor.ac = { value: acValue };
+  } else if (ac) {
+    derivedUnavailable.push('ac');
   }
 
   if (typeof details.level === 'number') {

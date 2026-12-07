@@ -73,16 +73,19 @@ that too and applies the entries in order (#232).
 **The writer's own changes are not broadcast back to it.** In both 13.348 and
 14.369 the server sends the broadcast to every socket *except* the one that
 made the request, and answers that socket only through the ack. `modifyDocument()`
-does not apply the ack to `worldData`, so a read after the MCP's own write
-returns the pre-write value until `refresh_world_data`. This is read from the
-server source and not yet confirmed against a live world (#323).
+therefore applies the **primary** ack response to `worldData` itself (through
+the same broadcast path, so it is also replayed into an in-flight refresh), and
+a read after the MCP's own write sees it. Side-effect responses in a v14
+`{ results }` ack are not applied; those still need `refresh_world_data`. The
+server behaviour is read from the source and not yet confirmed against a live
+world (#323).
 
 Consequences for new write tools:
 
-- **Do not hand-patch `worldData` in a single mutation method.** If the
-  own-write gap above is closed, close it once, in `modifyDocument()`, by
-  applying the ack through `world-cache.ts`. Applying is idempotent (`create`
-  upserts by `_id`), so a change that also arrives as a broadcast is harmless.
+- **Do not hand-patch `worldData` in a single mutation method.** The own-write
+  gap is closed once, in `modifyDocument()`, by applying the ack through
+  `world-cache.ts`. Applying is idempotent (`create` upserts by `_id`), so a
+  change that also arrives as a broadcast is harmless.
 - **A new document type needs a map entry**, not new plumbing: add it to
   `TOP_LEVEL_COLLECTIONS` or `EMBEDDED_COLLECTIONS` in `world-cache.ts`.
   Unmapped types are dropped silently (by design — an unmodelled payload leaves

@@ -55,7 +55,7 @@ export async function handleSearchActors(
         const hpText = isDerivedUnavailable(actor, 'hpMax')
           ? `${actor.hp?.value ?? 'Unknown'} (max not available in Socket.IO mode)`
           : `${actor.hp?.value ?? 'Unknown'}/${actor.hp?.max ?? 'Unknown'}`;
-        return `- **${actor.name}** (${actor.type}) - Level ${actor.level ?? 'Unknown'} - HP: ${hpText}`;
+        return `- **${actor.name}** (actor_id: ${actor._id}) (${actor.type}) - Level ${actor.level ?? 'Unknown'} - HP: ${hpText}`;
       })
       .join('\n');
 

@@ -93,6 +93,10 @@ export function parseDocumentBroadcast(payload: unknown): DocumentBroadcast | nu
   const broadcast: DocumentBroadcast = { type, action, result };
 
   const parentUuid = isRecord(operation) ? operation.parentUuid : undefined;
+  // Compendium documents are outside the world snapshot, even if IDs coincide.
+  if (isRecord(operation) && operation.pack) {
+    return null;
+  }
   if (typeof parentUuid === 'string' && parentUuid) {
     broadcast.parentUuid = parentUuid;
   }
@@ -162,7 +166,27 @@ function sanitize(doc: Record<string, unknown>): Record<string, unknown> {
  */
 function mergePatch(target: Record<string, unknown>, patch: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(patch)) {
-    if (FORBIDDEN_KEYS.has(key)) {
+    const path = key.split('.');
+    if (path.some((part) => FORBIDDEN_KEYS.has(part))) {
+      continue;
+    }
+    if (path.length > 1) {
+      let parent = target;
+      for (const part of path.slice(0, -1)) {
+        if (!isRecord(parent[part])) {
+          parent[part] = {};
+        }
+        parent = parent[part] as Record<string, unknown>;
+      }
+      const leaf = path.at(-1);
+      if (leaf) {
+        mergePatch(parent, { [leaf]: value });
+      }
+      continue;
+    }
+    // Foundry's deletion syntax is "path.-=key": null.
+    if (key.startsWith('-=')) {
+      delete target[key.slice(2)];
       continue;
     }
     if (value === null) {

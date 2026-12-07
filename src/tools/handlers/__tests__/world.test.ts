@@ -61,13 +61,13 @@ describe('handleSearchWorld', () => {
     expect(client.searchWorld).toHaveBeenCalledWith('w');
     expect(text).toContain('**World Search** — "w"');
     expect(text).toContain('**Actors** (1)');
-    expect(text).toContain('Wizard (character)');
+    expect(text).toContain('Wizard (actor_id: a-Wizard) (character)');
     expect(text).toContain('**Items** (1)');
-    expect(text).toContain('Wand (weapon)');
+    expect(text).toContain('Wand (item_id: i-Wand) (weapon)');
     expect(text).toContain('**Scenes** (1)');
-    expect(text).toContain('Tower [ACTIVE]');
+    expect(text).toContain('Tower (scene_id: s-Tower) [ACTIVE]');
     expect(text).toContain('**Journals** (1)');
-    expect(text).toContain('Lore');
+    expect(text).toContain('Lore (journal_id: j-Lore)');
   });
 
   it('limits each section to the configured limit (default 5)', async () => {
@@ -136,9 +136,13 @@ describe('handleSearchWorld', () => {
 
     const result = await handleSearchWorld({ query: 'moonstone' }, client);
     const output = getText(result);
-    expect(output).toContain('Old Brooch (weapon) — match in system.description.value:');
+    expect(output).toContain(
+      'Old Brooch (item_id: i-Old Brooch) (weapon) — match in system.description.value:',
+    );
     expect(output).toContain('Carved from amber and moonstone.');
-    expect(output).toContain('Campaign Notes — match in pages[0].text.content:');
+    expect(output).toContain(
+      'Campaign Notes (journal_id: j-Campaign Notes) — match in pages[0].text.content:',
+    );
     expect(output).toContain('The innkeeper knows the silver key.');
   });
 

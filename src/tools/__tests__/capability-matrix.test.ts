@@ -78,6 +78,8 @@ const TOOL_MATRIX: Readonly<Record<string, Row>> = {
   // Base actor data from the snapshot, prepared AC / max HP / saves from the bridge.
   search_actors: ACTOR_READ,
   get_actor_details: ACTOR_READ,
+  // Actor-owned items come from the cached snapshot only.
+  get_actor_items: WORLD_SNAPSHOT,
   search_items: BASE_READ,
   get_scene_info: BASE_READ,
   generate_npc: LOCAL,

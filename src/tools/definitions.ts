@@ -64,7 +64,7 @@ export const actorTools = [
   {
     name: 'search_actors',
     description:
-      "Search actors (player characters, NPCs) by name, optionally filtered by type. Returns a summary line per match: name, type, level and current/max HP. Use when: checking whether an actor exists, or getting a quick roster with HP. Do not use when: you already have the actorId and want that actor's ability scores - use get_actor_details; or you need the actorId itself, which this tool does not print - read the foundry://actors resource, whose JSON lists up to the first 100 actors with their _id (not exhaustive in larger worlds).",
+      "Search actors (player characters, NPCs) by name, optionally filtered by type. Returns a summary line per match: name, actor_id, type, level and current/max HP. Use when: checking whether an actor exists, finding an actor's ID, or getting a quick roster with HP. Pass the returned actor_id as actorId to get_actor_details or actor mutation tools. Do not use when: you already have the actorId and want that actor's ability scores - use get_actor_details.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -89,7 +89,7 @@ export const actorTools = [
   {
     name: 'get_actor_details',
     description:
-      'Get details for one actor by id: type, level, current/max HP, AC and ability scores; no biography or description text is returned (the description line always reads "No description available."). Use when: you have an actorId and need its current HP or ability scores - notably as the read-before-write step for update_actor_attributes. Do not use when: you only have a name - run search_actors first; or you need the ids of items the actor owns, which this tool does not return (no tool in this server lists owned-item ids - ask the user for the itemId).',
+      'Get details for one actor by id: type, level, current/max HP, AC and ability scores; no biography or description text is returned (the description line always reads "No description available."). Use when: you have an actorId and need its current HP or ability scores - notably as the read-before-write step for update_actor_attributes. Do not use when: you only have a name - run search_actors first; or you need inventory, features, spells or owned-item IDs - use get_actor_items.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,6 +99,34 @@ export const actorTools = [
         },
       },
       required: ['actorId'],
+    },
+  },
+  {
+    name: 'get_actor_items',
+    description:
+      "Read all items owned by an actor, grouped as inventory, features and spells. For player characters returns JSON with actor_id, actor name, counts and each item's item_id, name, type, description and relevant stored fields. For NPCs returns compact lines: item ID · name · type · summary, plain-text descriptions, non-default inventory fields, and activity_id plus stored roll inputs for attacks/features. NPC damage uses formulas (e.g. 2d8+@mod bludgeoning; 2d8 force); empty values, false and known defaults are recursively omitted. NPC spells show only level, method and activity IDs, without full descriptions, components, materials or area templates. Set full_json=true to inspect NPC items' complete raw system data, including unpruned damage and activities, before precise edits. Features include feats, classes, subclasses, race/species and background; inventory includes equipment, weapons, consumables, containers and other item types. Player spells include level, school, method and raw prepared/preparation values; these are not normalized into booleans. Use when: inspecting an actor's possessions, features or spells, or finding owned item/activity IDs for item tools (update_actor_item patches system.activities.{activity_id}). Requires Socket.IO world data (FOUNDRY_API_KEY unset). Does not return world or compendium items, derived spell attack/DC values, or execute any mutations.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actor_id: {
+          type: 'string',
+          pattern: '^(?:Actor\\.)?[A-Za-z0-9]{16}$',
+          description: 'Actor ID returned by search_actors, or Actor.<id> UUID',
+        },
+        include_descriptions: {
+          type: 'boolean',
+          default: true,
+          description:
+            'Include item descriptions (PC: stored HTML; NPC: plain text, spells always summarized); false omits descriptions',
+        },
+        full_json: {
+          type: 'boolean',
+          default: false,
+          description:
+            "For NPCs return grouped JSON with each item's complete raw system data instead of compact text; include_descriptions=false omits system.description. PC output is unchanged.",
+        },
+      },
+      required: ['actor_id'],
     },
   },
 ];
@@ -285,7 +313,7 @@ export const itemMutationTools = [
   {
     name: 'update_actor_item',
     description:
-      "Apply a JSON merge patch to an item's system data on an actor: nested paths such as activities.{id}.consumption.targets are supported, values are absolute (arrays replace, null deletes). Use when: changing fields on an item the actor already owns, given actorId + itemId. Do not use when: adding a new item (create_actor_item) or removing one (delete_actor_item). Canonical target: D&D 5e v4+ activity schema. " +
+      "Update an actor-owned item's document-level name and/or img without recreating it, and optionally apply a JSON merge patch to its system data. name and img are top-level tool arguments; patch still targets item.system, with nested paths such as activities.{id}.consumption.targets supported and absolute values (arrays replace, null deletes). Provide at least one of name, img or patch; they may be combined in one update. Use when: renaming, changing an icon, or changing system fields on an item the actor already owns, given actorId + itemId. Do not use when: adding a new item (create_actor_item) or removing one (delete_actor_item). Canonical target: D&D 5e v4+ activity schema. " +
       WRITE_GATE,
     inputSchema: {
       type: 'object',
@@ -301,16 +329,28 @@ export const itemMutationTools = [
         patch: {
           type: 'object',
           description:
-            'JSON merge patch applied to item.system; nested paths supported (e.g. activities.{id}.consumption.targets)',
+            'Optional JSON merge patch applied to item.system; nested paths supported (e.g. activities.{id}.consumption.targets). Document name/img belong in top-level arguments, outside patch.',
+        },
+        name: {
+          type: 'string',
+          minLength: 1,
+          pattern: '\\S',
+          description: 'New item document name; omitted leaves the current name unchanged',
+        },
+        img: {
+          type: 'string',
+          description:
+            'New item document icon path or URL; omitted leaves the current image unchanged',
         },
       },
-      required: ['actorId', 'itemId', 'patch'],
+      required: ['actorId', 'itemId'],
+      anyOf: [{ required: ['patch'] }, { required: ['name'] }, { required: ['img'] }],
     },
   },
   {
     name: 'delete_actor_item',
     description:
-      "Permanently remove an item owned by an actor. Use when: the user explicitly asks to delete or discard a specific owned item, and has given you the itemId - no tool in this server lists owned-item ids, so never guess one. Do not use when: only the item's data needs to change - use update_actor_item. In a replacement or migration flow, run create_actor_item first and this second: the two calls are not atomic, and failing after the delete loses the item. Echo the actorId and itemId back to the user and get their confirmation before calling. " +
+      "Permanently remove an item owned by an actor. Use when: the user explicitly asks to delete or discard a specific owned item. Resolve the itemId with get_actor_items and never guess one. Do not use when: only the item's data needs to change - use update_actor_item. In a replacement or migration flow, run create_actor_item first and this second: the two calls are not atomic, and failing after the delete loses the item. Echo the actorId and itemId back to the user and get their confirmation before calling. " +
       CONFIRM_FIRST +
       ' ' +
       WRITE_GATE,
@@ -815,7 +855,7 @@ export const worldTools = [
   {
     name: 'search_world',
     description:
-      'Search the world snapshot across actor, item, scene and journal names as well as their available descriptive text: actor biographies, item descriptions, scene notes/drawings/token names and journal page text. Results are grouped by collection; content matches include a short plain-text excerpt and a field path. Case- and accent-insensitive phrase matching. A blank query, or one that reduces to nothing once markup is stripped (e.g. "<b>"), returns no documents (it is not match-all). Requires a loaded Socket.IO world snapshot; does not search compendiums, attached files or arbitrary system fields. This tool does not print document ids - read the foundry://actors, foundry://items and foundry://journals resources, whose JSON lists documents with their _id (not exhaustive in larger worlds). Use when: you do not know where a name or narrative phrase occurs. Do not use when: you already know the collection - use search_actors, search_items or search_journals.',
+      'Search the world snapshot across actor, item, scene and journal names as well as their available descriptive text: actor biographies, item descriptions, scene notes/drawings/token names and journal page text. Results are grouped by collection; content matches include a short plain-text excerpt and a field path. Case- and accent-insensitive phrase matching. A blank query, or one that reduces to nothing once markup is stripped (e.g. "<b>"), returns no documents (it is not match-all). Requires a loaded Socket.IO world snapshot; does not search compendiums, attached files or arbitrary system fields. Each match prints its document ID beside its name: actor_id, item_id, scene_id or journal_id. Use when: you do not know where a name or narrative phrase occurs, or need a world document ID. Do not use when: you already know the collection - use search_actors, search_items or search_journals; for items owned by an actor use get_actor_items.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -13,6 +13,7 @@ import type {
 import type { DiagnosticSystem } from '../utils/diagnostics.js';
 import { logger } from '../utils/logger.js';
 import type { ToolContext, ToolResult } from './base.js';
+import { handleGetActorItems } from './handlers/actor-items.js';
 import { handleUpdateActorAttribute } from './handlers/actor-mutations.js';
 import { handleGetActorDetails, handleSearchActors } from './handlers/actors.js';
 import { handleGetChatMessages } from './handlers/chat.js';
@@ -97,6 +98,8 @@ export async function routeToolRequest(
     // Actor tools
     case 'search_actors':
       return handleSearchActors(args, foundryClient);
+    case 'get_actor_items':
+      return handleGetActorItems(args, foundryClient);
     case 'get_actor_details':
       if (!('actorId' in args) || typeof args.actorId !== 'string') {
         throw new Error('Missing required parameter: actorId');
@@ -162,11 +165,8 @@ export async function routeToolRequest(
       if (!('itemId' in args) || typeof args.itemId !== 'string') {
         throw new Error('Missing required parameter: itemId');
       }
-      if (!('patch' in args) || typeof args.patch !== 'object' || args.patch === null) {
-        throw new Error('Missing required parameter: patch');
-      }
       return handleUpdateActorItem(
-        args as { actorId: string; itemId: string; patch: Record<string, unknown> },
+        args as Parameters<typeof handleUpdateActorItem>[0],
         foundryClient,
       );
     case 'delete_actor_item':

@@ -2,6 +2,8 @@ import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { describe, expect, it, vi } from 'vitest';
 import { FoundryClient } from '../../../foundry/client.js';
 import type { FoundryItem } from '../../../foundry/types.js';
+import { getAllTools } from '../../definitions.js';
+import { routeToolRequest } from '../../router.js';
 import {
   handleCreateActorItem,
   handleDeleteActorItem,
@@ -146,6 +148,85 @@ describe('item mutation handlers', () => {
   });
 
   describe('handleUpdateActorItem', () => {
+    it('advertises and routes top-level name/img without requiring a system patch', async () => {
+      const schema = getAllTools().find((tool) => tool.name === 'update_actor_item')?.inputSchema;
+      expect(schema?.required).toEqual(['actorId', 'itemId']);
+      expect(schema?.properties).toHaveProperty('name');
+      expect(schema?.properties).toHaveProperty('img');
+      expect(schema?.anyOf).toEqual([
+        { required: ['patch'] },
+        { required: ['name'] },
+        { required: ['img'] },
+      ]);
+      const mockClient = createMockClient({
+        updateActorItem: vi.fn(async () => ({ ...sampleItem, name: 'Force Bolt' })),
+      });
+      const result = await routeToolRequest(
+        'update_actor_item',
+        {
+          actorId: VALID_ACTOR_ID,
+          itemId: VALID_ITEM_ID,
+          name: 'Force Bolt',
+          img: 'icons/magic/bolt.webp',
+        },
+        mockClient,
+        undefined as never,
+        undefined as never,
+      );
+      expect(mockClient.updateActorItem).toHaveBeenCalledWith(
+        VALID_ACTOR_ID,
+        VALID_ITEM_ID,
+        undefined,
+        { name: 'Force Bolt', img: 'icons/magic/bolt.webp' },
+      );
+      expect(result.content[0]?.text).toContain('Force Bolt');
+      expect(result.content[0]?.text).toContain('**Patched keys:** name, img');
+    });
+
+    it('combines metadata with a system patch in one call', async () => {
+      const mockClient = createMockClient();
+      const patch = { activities: { hit: { attack: { bonus: '3' } } } };
+      const result = await handleUpdateActorItem(
+        {
+          actorId: VALID_ACTOR_ID,
+          itemId: VALID_ITEM_ID,
+          name: 'New Sword',
+          img: 'icons/sword.svg',
+          patch,
+        },
+        mockClient,
+      );
+      expect(mockClient.updateActorItem).toHaveBeenCalledWith(
+        VALID_ACTOR_ID,
+        VALID_ITEM_ID,
+        patch,
+        { name: 'New Sword', img: 'icons/sword.svg' },
+      );
+      expect(result.content[0]?.text).toContain('name, img, system.activities');
+    });
+
+    it.each([
+      {},
+      { name: '' },
+      { name: '  ' },
+      { name: 42 },
+      { name: null },
+      { img: 42 },
+      { img: null },
+      { patch: [] },
+      { name: 'Valid', patch: null },
+    ])('rejects invalid item updates before calling the client: %j', async (fields) => {
+      const mockClient = createMockClient();
+      await expect(
+        handleUpdateActorItem(
+          { actorId: VALID_ACTOR_ID, itemId: VALID_ITEM_ID, ...fields } as Parameters<
+            typeof handleUpdateActorItem
+          >[0],
+          mockClient,
+        ),
+      ).rejects.toThrow(McpError);
+      expect(mockClient.updateActorItem).not.toHaveBeenCalled();
+    });
     it('updates an item with a system patch', async () => {
       const mockClient = createMockClient();
       const result = await handleUpdateActorItem(
@@ -372,6 +453,134 @@ describe('FoundryClient item mutations (modifyDocument)', () => {
       },
     });
   });
+
+  it('makes acknowledged item writes immediately visible in actor reads without broadcasts', async () => {
+    const client = buildClient();
+    const world = {
+      system: { id: 'dnd5e' },
+      actors: [
+        {
+          _id: VALID_ACTOR_ID,
+          name: 'Guard',
+          type: 'npc',
+          system: { attributes: { hp: { value: 20, max: 20 } } },
+          items: [
+            { _id: VALID_ITEM_ID, name: 'Sword', type: 'weapon', system: { equipped: true } },
+          ],
+        },
+      ],
+    };
+    (client as unknown as { worldData: unknown }).worldData = world;
+    await client.updateActorItem(
+      VALID_ACTOR_ID,
+      VALID_ITEM_ID,
+      { activities: { hit: { attack: { bonus: '2' } } } },
+      { name: 'Force Bolt', img: 'icons/bolt.webp' },
+    );
+    expect(client.getRawActor(VALID_ACTOR_ID)?.items?.[0]).toMatchObject({
+      _id: VALID_ITEM_ID,
+      name: 'Force Bolt',
+      img: 'icons/bolt.webp',
+      system: { equipped: true, activities: { hit: { attack: { bonus: '2' } } } },
+    });
+    const emit = (client as unknown as { socket: { emit: ReturnType<typeof vi.fn> } }).socket.emit;
+    emit.mockImplementationOnce((_event, _payload, cb) => cb({ result: [VALID_ITEM_ID] }));
+    await client.deleteActorItem(VALID_ACTOR_ID, VALID_ITEM_ID);
+    expect(client.getRawActor(VALID_ACTOR_ID)?.items).toHaveLength(0);
+  });
+
+  it('makes acknowledged dot-path actor updates visible on the very next read', async () => {
+    const client = buildClient();
+    (client as unknown as { worldData: unknown }).worldData = {
+      system: { id: 'dnd5e' },
+      actors: [
+        {
+          _id: VALID_ACTOR_ID,
+          name: 'Guard',
+          type: 'npc',
+          system: { attributes: { hp: { value: 20, max: 20 } } },
+        },
+      ],
+    };
+    await client.updateActorAttribute(VALID_ACTOR_ID, { 'attributes.hp.value': 12 });
+    expect((await client.getActor(VALID_ACTOR_ID)).hp).toEqual({ value: 12, max: 20 });
+    expect((await client.searchActors({ query: 'Guard' })).actors[0]?.hp?.value).toBe(12);
+  });
+
+  it.each([
+    { name: 'Renamed' },
+    { img: 'icons/bolt.webp' },
+    { img: '' },
+    { name: 'Renamed', img: 'icons/bolt.webp' },
+  ])(
+    'updates document fields without touching system or recreating the item: %j',
+    async (fields) => {
+      const client = buildClient();
+      const result = await client.updateActorItem(VALID_ACTOR_ID, VALID_ITEM_ID, undefined, fields);
+      const [event, body] = lastRequest(client);
+      expect(event).toBe('modifyDocument');
+      expect(body).toMatchObject({
+        type: 'Item',
+        action: 'update',
+        operation: {
+          updates: [{ _id: VALID_ITEM_ID, ...fields }],
+          parentUuid: `Actor.${VALID_ACTOR_ID}`,
+          diff: true,
+          recursive: true,
+        },
+      });
+      expect(body.operation.updates[0]).not.toHaveProperty('system');
+      expect(result).toEqual({ _id: VALID_ITEM_ID, ...fields });
+      expect(
+        (client as unknown as { socket: { emit: ReturnType<typeof vi.fn> } }).socket.emit,
+      ).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('sends name, img and a nested system patch in one update, preserving patch semantics', async () => {
+    const client = buildClient();
+    const patch = {
+      activities: { hit: { damage: { parts: [{ number: 2, denomination: 8 }] }, old: null } },
+    };
+    const before = JSON.stringify(patch);
+    await client.updateActorItem(VALID_ACTOR_ID, VALID_ITEM_ID, patch, {
+      name: 'Force Bolt',
+      img: 'icons/bolt.webp',
+    });
+    const [, body] = lastRequest(client);
+    expect(body.operation.updates).toEqual([
+      { _id: VALID_ITEM_ID, name: 'Force Bolt', img: 'icons/bolt.webp', system: patch },
+    ]);
+    expect(JSON.stringify(patch)).toBe(before);
+  });
+
+  it.each([{ name: '' }, { name: '  ' }, { name: 42 }, { img: false }])(
+    'validates document fields even when called directly: %j',
+    async (fields) => {
+      const client = buildClient();
+      await expect(
+        client.updateActorItem(
+          VALID_ACTOR_ID,
+          VALID_ITEM_ID,
+          undefined,
+          fields as Partial<Pick<FoundryItem, 'name' | 'img'>>,
+        ),
+      ).rejects.toThrow(/must be/);
+      expect(
+        (client as unknown as { socket: { emit: ReturnType<typeof vi.fn> } }).socket.emit,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ writeEnabled: false }, { connected: false }])(
+    'keeps write guards for metadata-only updates: %j',
+    async (options) => {
+      const client = buildClient(options);
+      await expect(
+        client.updateActorItem(VALID_ACTOR_ID, VALID_ITEM_ID, undefined, { name: 'Renamed' }),
+      ).rejects.toThrow(/FOUNDRY_WRITE_ENABLED|Socket\.IO connection/);
+    },
+  );
 
   it('deletes an item by id with parentUuid', async () => {
     const client = buildClient();

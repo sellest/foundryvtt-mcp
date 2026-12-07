@@ -11,6 +11,7 @@ import type { FoundryClient } from '../foundry/client.js';
 import type { DiagnosticSystem } from '../utils/diagnostics.js';
 import { logger } from '../utils/logger.js';
 import type { ToolContext } from './base.js';
+import { handleGetActorItems } from './handlers/actor-items.js';
 // Import legacy handlers for tools not yet converted
 import { handleGetActorDetails, handleSearchActors } from './handlers/actors.js';
 import {
@@ -78,6 +79,8 @@ async function routeLegacyTool(
     // Actor tools
     case 'search_actors':
       return handleSearchActors(args, foundryClient);
+    case 'get_actor_items':
+      return handleGetActorItems(args, foundryClient);
     case 'get_actor_details':
       if (!('actorId' in args) || typeof args.actorId !== 'string') {
         throw new Error('Missing required parameter: actorId');

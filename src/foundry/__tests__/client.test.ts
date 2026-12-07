@@ -942,43 +942,16 @@ describe('FoundryClient', () => {
     });
   });
 
-  describe('refreshWorldData listener cleanup', () => {
-    /**
-     * Builds a minimal mock socket that records `once`/`off`/`emit` calls and
-     * lets the test trigger the registered 'world' handler manually.
-     */
+  describe('refreshWorldData acknowledgement', () => {
     function buildMockSocket() {
-      const listeners = new Map<string, (...args: unknown[]) => void>();
-      const socket = {
-        connected: true,
-        once: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
-          listeners.set(event, handler);
-          return socket;
-        }),
-        off: vi.fn((event: string, _handler: (...args: unknown[]) => void) => {
-          listeners.delete(event);
-          return socket;
-        }),
-        emit: vi.fn(),
-        disconnect: vi.fn(),
-      };
-      return { socket, listeners };
+      return { connected: true, emit: vi.fn() };
     }
 
-    it('removes the world listener on the success path', async () => {
-      client = new FoundryClient({ baseUrl: 'http://localhost:30000', timeout: 50 });
-      const { socket, listeners } = buildMockSocket();
-      // Inject the mock socket — bypasses the real Socket.IO connect path.
-      (client as unknown as { socket: typeof socket }).socket = socket;
-
-      const refresh = client.refreshWorldData();
-
-      // Trigger the 'world' event handler with a minimal valid WorldData payload.
-      const handler = listeners.get('world');
-      expect(handler).toBeDefined();
-      handler?.({
+    function buildWorldData() {
+      return {
         userId: 'test-user',
-        actors: [],
+        system: { id: 'dnd5e' },
+        actors: [{ _id: 'aaaaaaaaaaaaaaaa', name: 'New actor', type: 'character', system: {} }],
         scenes: [],
         items: [],
         journal: [],
@@ -990,28 +963,149 @@ describe('FoundryClient', () => {
         playlists: [],
         tables: [],
         folders: [],
+      };
+    }
+
+    it('requests world data via acknowledgement and replaces the stale cache', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000', timeout: 50 });
+      const socket = buildMockSocket();
+      const state = client as unknown as {
+        socket: typeof socket;
+        worldData: unknown;
+        worldDataStale: boolean;
+      };
+      state.socket = socket;
+      state.worldData = { ...buildWorldData(), actors: [] };
+      state.worldDataStale = true;
+      const data = buildWorldData();
+      socket.emit.mockImplementation((event, ack) => {
+        expect(event).toBe('world');
+        ack(data);
       });
 
-      await refresh;
+      await client.refreshWorldData();
 
-      expect(socket.once).toHaveBeenCalledWith('world', expect.any(Function));
-      const registeredHandler = socket.once.mock.calls[0]?.[1];
-      expect(socket.off).toHaveBeenCalledWith('world', registeredHandler);
-      expect(listeners.has('world')).toBe(false);
+      expect(socket.emit).toHaveBeenCalledWith('world', expect.any(Function));
+      expect(client.getWorldData()).toBe(data);
+      expect(client.getWorldSummary().actors).toBe(1);
+      expect(client.isWorldDataStale()).toBe(false);
     });
 
-    it('removes the world listener on the timeout path', async () => {
-      // Short timeout so the test runs fast; never trigger the 'world' event.
+    it('keeps the stale cache on timeout and ignores a late acknowledgement', async () => {
       client = new FoundryClient({ baseUrl: 'http://localhost:30000', timeout: 25 });
-      const { socket, listeners } = buildMockSocket();
-      (client as unknown as { socket: typeof socket }).socket = socket;
+      const socket = buildMockSocket();
+      const data = buildWorldData();
+      const state = client as unknown as {
+        socket: typeof socket;
+        worldData: unknown;
+        worldDataStale: boolean;
+      };
+      state.socket = socket;
+      state.worldData = data;
+      state.worldDataStale = true;
 
       await expect(client.refreshWorldData()).rejects.toThrow('Refresh timeout');
 
-      expect(socket.once).toHaveBeenCalledWith('world', expect.any(Function));
-      const registeredHandler = socket.once.mock.calls[0]?.[1];
-      expect(socket.off).toHaveBeenCalledWith('world', registeredHandler);
-      expect(listeners.has('world')).toBe(false);
+      expect(socket.emit).toHaveBeenCalledWith('world', expect.any(Function));
+      const ack = socket.emit.mock.calls[0]?.[1];
+      ack({ ...data, actors: [] });
+      expect(client.getWorldData()).toBe(data);
+      expect(client.isWorldDataStale()).toBe(true);
+    });
+
+    it('rejects a disconnected socket without emitting a request', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const socket = buildMockSocket();
+      socket.connected = false;
+      (client as unknown as { socket: typeof socket }).socket = socket;
+
+      await expect(client.refreshWorldData()).rejects.toThrow('Not connected');
+      expect(socket.emit).not.toHaveBeenCalled();
+    });
+
+    it('refreshes subsequent actor searches and details, not just collection counts', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const socket = buildMockSocket();
+      const initial = buildWorldData();
+      initial.actors[0].name = 'Old actor';
+      const state = client as unknown as { socket: typeof socket; worldData: unknown };
+      state.socket = socket;
+      state.worldData = initial;
+      const updated = buildWorldData();
+      updated.actors[0].system = { attributes: { hp: { value: 9, max: 20 } } };
+      socket.emit.mockImplementation((_event, ack) => ack(updated));
+      expect((await client.searchActors({ query: 'Old' })).actors).toHaveLength(1);
+      await client.refreshWorldData();
+      expect((await client.searchActors({ query: 'Old' })).actors).toHaveLength(0);
+      expect((await client.searchActors({ query: 'New' })).actors).toHaveLength(1);
+      expect((await client.getActor('aaaaaaaaaaaaaaaa')).hp).toEqual({ value: 9, max: 20 });
+    });
+
+    it('coalesces concurrent refreshes and replays broadcasts received before snapshot replacement', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const socket = buildMockSocket();
+      const initial = buildWorldData();
+      const state = client as unknown as {
+        socket: typeof socket;
+        worldData: unknown;
+        onDocumentBroadcast: (payload: unknown) => void;
+        onUserActivity: (id: string, activity: unknown) => void;
+      };
+      state.socket = socket;
+      state.worldData = initial;
+      const first = client.refreshWorldData();
+      const second = client.refreshWorldData();
+      expect(socket.emit).toHaveBeenCalledTimes(1);
+      state.onDocumentBroadcast({
+        type: 'Actor',
+        action: 'update',
+        result: [{ _id: 'aaaaaaaaaaaaaaaa', name: 'Live actor', 'system.attributes.hp.value': 7 }],
+      });
+      state.onUserActivity('online-user', { active: true });
+      const snapshot = buildWorldData();
+      socket.emit.mock.calls[0]?.[1](snapshot);
+      // Covers a broadcast delivered after ack but before the await continuation.
+      state.onDocumentBroadcast({
+        type: 'Actor',
+        action: 'update',
+        result: [{ _id: 'aaaaaaaaaaaaaaaa', name: 'Newest actor' }],
+      });
+      await Promise.all([first, second]);
+      expect((await client.getActor('aaaaaaaaaaaaaaaa')).name).toBe('Newest actor');
+      expect((await client.getActor('aaaaaaaaaaaaaaaa')).hp?.value).toBe(7);
+      expect(client.getWorldData()?.activeUsers).toContain('online-user');
+    });
+
+    it('rejects malformed snapshots and preserves the previous snapshot', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const socket = buildMockSocket();
+      const initial = buildWorldData();
+      const state = client as unknown as {
+        socket: typeof socket;
+        worldData: unknown;
+        worldDataStale: boolean;
+      };
+      state.socket = socket;
+      state.worldData = initial;
+      state.worldDataStale = true;
+      socket.emit.mockImplementation((_event, ack) => ack({}));
+      await expect(client.refreshWorldData()).rejects.toThrow('Invalid world data response');
+      expect(client.getWorldData()).toBe(initial);
+      expect(client.isWorldDataStale()).toBe(true);
+    });
+
+    it('does not reinstall a late snapshot after disconnection', async () => {
+      client = new FoundryClient({ baseUrl: 'http://localhost:30000' });
+      const socket = buildMockSocket();
+      const state = client as unknown as { socket: typeof socket | null; worldData: unknown };
+      state.socket = socket;
+      state.worldData = buildWorldData();
+      const refreshing = client.refreshWorldData();
+      state.socket = null;
+      state.worldData = null;
+      socket.emit.mock.calls[0]?.[1](buildWorldData());
+      await expect(refreshing).rejects.toThrow('Connection changed');
+      expect(client.getWorldData()).toBeNull();
     });
   });
 
@@ -1268,8 +1362,19 @@ describe('FoundryClient', () => {
         expect(actor.derivedUnavailable).not.toContain('ac');
       });
 
-      it('marks a non-flat AC unavailable instead of using the stored flat value', async () => {
+      it('derives a non-flat AC instead of using the stored flat value', async () => {
+        // Unarmored, DEX 11: default calc is 10 + 0, not the stale flat 16.
         const actor = await mapActor(sourceCharacter());
+
+        expect(actor.ac).toEqual({ value: 10 });
+        expect(actor.derivedUnavailable ?? []).not.toContain('ac');
+      });
+
+      it('marks an AC unavailable when it cannot be derived', async () => {
+        const raw = sourceCharacter();
+        raw.system.attributes.ac = { flat: 16, calc: 'custom', formula: '' };
+
+        const actor = await mapActor(raw);
 
         expect(actor.ac).toBeUndefined();
         expect(actor.derivedUnavailable).toContain('ac');

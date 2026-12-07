@@ -22,14 +22,14 @@ describe('MCP tool availability by transport', () => {
     const all = getAllTools().map((tool) => tool.name);
     const union = new Set([...names(socketWritable), ...names(restReadOnly)]);
 
-    expect(all).toHaveLength(33);
+    expect(all).toHaveLength(34);
     expect(new Set(all).size).toBe(all.length);
     expect(union).toEqual(new Set(all));
   });
 
   it('shows socket world reads and local helpers but hides writes when disabled', () => {
     const available = names(socketReadOnly);
-    expect(available).toHaveLength(18);
+    expect(available).toHaveLength(19);
     expect(available).toContain('search_world');
     expect(available).toContain('search_journals');
     expect(available).toContain('get_combat_state');
@@ -43,7 +43,7 @@ describe('MCP tool availability by transport', () => {
 
   it('shows the 11 mutating tools only with Socket.IO write opt-in', () => {
     const available = names(socketWritable);
-    expect(available).toHaveLength(29);
+    expect(available).toHaveLength(30);
     for (const toolName of [
       'update_actor_attributes',
       'create_actor_item',
@@ -171,7 +171,7 @@ describe('dual transport (Socket.IO primary, REST bridge augment)', () => {
     ]) {
       expect(available).toContain(toolName);
     }
-    expect(available).toHaveLength(22);
+    expect(available).toHaveLength(23);
   });
 
   it('still gates writes on FOUNDRY_WRITE_ENABLED', () => {

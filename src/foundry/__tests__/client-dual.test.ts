@@ -342,7 +342,7 @@ describe('FoundryClient dual transport', () => {
       const result = await client.searchActors({ query: 'paladin' });
 
       expect(rest.get).toHaveBeenCalledTimes(1);
-      expect(result.actors[0]?.derivedUnavailable).toEqual(['hpMax', 'ac']);
+      expect(result.actors[0]?.derivedUnavailable).toEqual(['hpMax']);
     });
 
     it('keeps other capabilities on the bridge while one is paused', async () => {
@@ -406,7 +406,7 @@ describe('FoundryClient dual transport', () => {
       const actor = await client.getActor(ACTOR_ID);
 
       expect(rest.get).toHaveBeenCalledTimes(3);
-      expect(actor.derivedUnavailable).toEqual(['hpMax', 'ac']);
+      expect(actor.derivedUnavailable).toEqual(['hpMax']);
     });
 
     it('reports a 4xx as rejected, a 5xx as a server error with its pause, never as unreachable', async () => {
@@ -475,8 +475,8 @@ describe('FoundryClient dual transport', () => {
 
       const actor = await client.getActor(ACTOR_ID);
 
-      expect(actor.ac).toBeUndefined();
-      expect(actor.derivedUnavailable).toEqual(['hpMax', 'ac']);
+      expect(actor.ac).toEqual({ value: 10 }); // derived: unarmored, DEX 11
+      expect(actor.derivedUnavailable).toEqual(['hpMax']);
     });
 
     it('falls back when the bridge answers an unknown shape', async () => {
@@ -485,7 +485,7 @@ describe('FoundryClient dual transport', () => {
 
       const actor = await client.getActor(ACTOR_ID);
 
-      expect(actor.derivedUnavailable).toEqual(['hpMax', 'ac']);
+      expect(actor.derivedUnavailable).toEqual(['hpMax']);
     });
 
     it('logs a failing capability once, not on every call', async () => {
@@ -541,7 +541,7 @@ describe('FoundryClient dual transport', () => {
       const result = await client.searchActors({ query: 'paladin' });
 
       expect(result.actors).toHaveLength(1);
-      expect(result.actors[0]?.derivedUnavailable).toEqual(['hpMax', 'ac']);
+      expect(result.actors[0]?.derivedUnavailable).toEqual(['hpMax']);
     });
   });
 

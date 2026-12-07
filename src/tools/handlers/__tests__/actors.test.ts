@@ -73,8 +73,10 @@ describe('handleSearchActors', () => {
     const result = await handleSearchActors({ query: '' }, client);
     const text = getText(result);
 
-    expect(text).toContain('**Fallen Hero** (character) - Level 3 - HP: 0/25');
-    expect(text).toContain('**Zero HP Creature** (character) - Level 0 - HP: 0/0');
+    expect(text).toContain('**Fallen Hero** (actor_id: actor-1) (character) - Level 3 - HP: 0/25');
+    expect(text).toContain(
+      '**Zero HP Creature** (actor_id: actor-1) (character) - Level 0 - HP: 0/0',
+    );
     expect(text).not.toContain('HP: Unknown');
   });
 
@@ -94,7 +96,9 @@ describe('handleSearchActors', () => {
     const result = await handleSearchActors({ query: '' }, client);
     const text = getText(result);
 
-    expect(text).toContain('**Wounded** (character) - Level 3 - HP: 20/Unknown');
+    expect(text).toContain(
+      '**Wounded** (actor_id: actor-1) (character) - Level 3 - HP: 20/Unknown',
+    );
   });
 
   it('passes through type filter when supplied', async () => {
@@ -166,7 +170,7 @@ describe('handleSearchActors', () => {
     const text = getText(await handleSearchActors({ query: '' }, client));
 
     expect(text).toContain(
-      '**Source Paladin** (character) - Level 3 - HP: 51 (max not available in Socket.IO mode)',
+      '**Source Paladin** (actor_id: actor-1) (character) - Level 3 - HP: 51 (max not available in Socket.IO mode)',
     );
     expect(text).not.toContain('Unknown');
   });

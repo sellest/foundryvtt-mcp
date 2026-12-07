@@ -76,6 +76,7 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> 
   roll_dice: ['dice'],
   search_actors: ['actors', 'actor-derived'],
   get_actor_details: ['actors', 'actor-derived'],
+  get_actor_items: ['world-snapshot'],
   search_items: ['items'],
   get_scene_info: ['scenes'],
   generate_npc: ['local'],

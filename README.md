@@ -145,6 +145,9 @@ Ask your AI assistant things like:
 
 - `search_actors` — find characters, NPCs, monsters
 - `get_actor_details` — detailed character information
+- `get_actor_items` — actor-owned inventory, features and spells. PCs retain detailed JSON; NPCs use compact text with item/activity IDs, damage formulas, plain-text descriptions and short spell summaries, recursively omitting empty values, false and known defaults. `full_json: true` returns complete raw NPC item system data (including damage and activities); `include_descriptions: false` omits descriptions in either format.
+
+  NPC fields also use short forms: `range=20/60 ft`, `attack=melee str +2`, `action` (one action), and `recharge 5–6, 1/1` (remaining/max uses). Additional non-default fields remain as compact JSON beside the summary. Formula-based use limits are preserved without evaluating them.
 - `search_items` — find equipment, spells, consumables
 - `search_compendium` — search enabled compendium packs by name/metadata (**requires the REST bridge**)
 - `get_scene_info` — current scene details
@@ -171,7 +174,7 @@ needs GM/owner permission. Set `FOUNDRY_WRITE_ENABLED=true` to enable them.
 - `apply_status_effect` — apply or remove a status condition (e.g. prone, stunned) on a token's actor
 - `update_actor_attributes` — patch an actor's `system` attributes (HP, currency, spell slots, …)
 - `create_actor_item` — add an inline item to an actor
-- `update_actor_item` — apply a JSON merge patch to an actor's item
+- `update_actor_item` — rename an actor-owned item with top-level `name`, change its icon with top-level `img`, and/or apply a `patch` to its `system` data. Provide at least one of these fields; they can be combined in one update without recreating the item.
 - `delete_actor_item` — remove an item from an actor
 - `create_journal_entry` — create a journal entry with one or more text pages
   (GM-only by default; pass `visibility` to let players read it)
@@ -181,7 +184,10 @@ needs GM/owner permission. Set `FOUNDRY_WRITE_ENABLED=true` to enable them.
 - `search_world` — case-insensitive **name** search across world actors, items, scenes and journals
 - `get_world_summary` — overview of the current world state
 - `refresh_world_data` — reload world data from FoundryVTT; needed after a dropped
-  connection, whose missed updates are never replayed into the cache
+  connection, whose missed updates are never replayed into the cache. Concurrent
+  refreshes share one request, and changes received during refresh are preserved.
+  Successful write acknowledgements update the snapshot before the next read,
+  without waiting for a separate broadcast.
 
 ### Game Mechanics
 
