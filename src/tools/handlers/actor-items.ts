@@ -54,6 +54,17 @@ function summarizeItem(item: WorldItem, includeDescriptions: boolean) {
   return result;
 }
 
+/** Apply `pattern` → `replacement` until the text stops changing. */
+function removeUntilStable(input: string, pattern: RegExp, replacement: string): string {
+  let text = input;
+  let previous: string;
+  do {
+    previous = text;
+    text = text.replace(pattern, replacement);
+  } while (text !== previous);
+  return text;
+}
+
 /** Strip importer markup while preserving text and paragraph boundaries. */
 function plainText(html: string): string {
   const entities: Record<string, string> = {
@@ -70,18 +81,12 @@ function plainText(html: string): string {
     rdquo: '”',
     ldquo: '“',
   };
-  // Repeat until stable: one pass can leave markup behind when it is nested
-  // (e.g. "<scr<script>…</script>ipt>"), so a single replace is not enough.
-  let text = html;
-  let previous: string;
-  do {
-    previous = text;
-    text = text
-      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-      .replace(/<!--[\s\S]*?-->/g, '')
-      .replace(/<\/?(?:p|div|br|li|h[1-6]|tr|td|th)\b[^>]*>/gi, ' ')
-      .replace(/<[^>]*>/g, '');
-  } while (text !== previous);
+  // Each removal repeats until stable: one pass can leave markup behind when it
+  // is nested (e.g. "<scr<script>…</script>ipt>").
+  let text = removeUntilStable(html, /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  text = removeUntilStable(text, /<!--[\s\S]*?-->/g, '');
+  text = removeUntilStable(text, /<\/?(?:p|div|br|li|h[1-6]|tr|td|th)\b[^>]*>/gi, ' ');
+  text = removeUntilStable(text, /<[^>]*>/g, '');
   // Entities are decoded last, so escaped text such as "&lt;b&gt;" stays literal.
   return text
     .replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (entity, key: string) => {
